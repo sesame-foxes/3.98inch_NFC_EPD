@@ -236,24 +236,31 @@ def pack_codes(codes: np.ndarray, width: int = WIDTH, height: int = HEIGHT) -> b
     packed = ((rev[:, :, 0] << 6) | (rev[:, :, 1] << 4) | (rev[:, :, 2] << 2) | rev[:, :, 3]).astype(np.uint8)
     return packed.tobytes()
 
-def map_panel_type(raw_bytes: bytes, panel_type: str = "A0") -> bytes:
+def map_panel_type(raw_bytes: bytes, panel_type: str = "A1") -> bytes:
     """
-    A0 / A1 屏幕物理行列转置映射:
-    A0: 第一半映射到偶数行, 第二半反向映射到奇数行
-    A1: 直通无映射
+    A0 / A1 屏幕物理行列映射。必须与 tools/epd_studio.html 的 mapPanelType 一致。
+
+    【2026-12-11 07:5x 结论 —— 本机必须用 A1，A0 不适用于这块屏】
+    用户反复实测：本机这块屏选 A1 直通，画面一直正确。
+    原因：mapCanvasToPhysicalCodes（g_screen_rot=1，final[X][Y]=canvas[551-X][767-Y]）
+    与 pack_codes（块 n <- 第 WIDTH-1-n 列）两步叠加后，块 n 里装的正是 canvas
+    第 n 列的数据 —— 物理列与画布列一一对应，直通即正位，不需要再重排。
+
+    A0 分支保留参考实现的原始公式（前一半行->偶数行、后一半行->奇数行倒序），
+    只对另一批面板成立；本机实测该档任何公式都会镜像/左右对调，属排布不匹配。
     """
     if panel_type.upper() == "A1":
         return raw_bytes
-    
-    rows = WIDTH
-    stride = HEIGHT // 4
+
+    rows = WIDTH                   # 552 个列块
+    stride = HEIGHT // 4           # 每块 192 字节
     out = bytearray(len(raw_bytes))
 
     for row in range(rows):
         target = 2 * row if row < rows // 2 else 2 * rows - 1 - 2 * row
-        src_offset = row * stride
-        dst_offset = target * stride
-        out[dst_offset:dst_offset + stride] = raw_bytes[src_offset:src_offset + stride]
+        src = row * stride
+        dst = target * stride
+        out[dst:dst + stride] = raw_bytes[src:src + stride]
 
     return bytes(out)
 

@@ -15,6 +15,11 @@
 
 static const char *TAG = "main";
 
+// 构建标识（由 firmware/CMakeLists.txt 注入 git 短哈希）；单独构建本文件时退化为 unknown
+#ifndef FW_GIT_HASH
+#define FW_GIT_HASH "unknown"
+#endif
+
 static inline int hex_nibble(int c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -104,7 +109,9 @@ void app_main(void) {
     printf("\n==========================================================\n");
     printf("  3.98\" Passive NFC EPD Studio (Pure RAM Direct Mode)    \n");
     printf("  Direct Client-Side Dither & Compression (Zero Flash Wear)\n");
+    printf("  BUILD %s @ %s %s\n", FW_GIT_HASH, __DATE__, __TIME__);
     printf("==========================================================\n\n");
+    printf("[BUILD] commit=%s\n", FW_GIT_HASH);   // 独立一行，grep 友好
 
     // 1. 初始化 NVS 存储 (供 Wi-Fi 射频校准使用)
     esp_err_t ret = nvs_flash_init();
