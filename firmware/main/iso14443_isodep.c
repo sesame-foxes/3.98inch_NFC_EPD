@@ -129,7 +129,11 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
         bool chunk_done = false;
         int chunk_retries = 0;
         int rack_retries = 0;
+        // 主动重同步（A0 随机失步恢复；A1 不超时故不进入）
+        int resync_count = 0;                  // 已翻转块号试探的次数
+        uint8_t base_block = s_block_number;   // 本 APDU 初始块号，6986 后据此翻回
         const int max_chunk_retries = 10;
+        const int max_resync = 2;              // 最多"翻过去、翻回来"各一次
 
         while (!chunk_done) {
             uint8_t rx_frame[260];
@@ -148,12 +152,30 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
                            s_block_number);
                 }
                 if (chunk_retries > max_chunk_retries) {
-                    return -1;
+                    if (resync_count >= max_resync) {
+                        s_block_number = base_block;  // 恢复，避免污染下一个 APDU
+                        return -1;
+                    }
+                    // ===== 主动重同步探测 =====
+                    // 同块号已重发 max_chunk_retries 次仍无应答，说明屏幕可能已失步
+                    // （收下该帧但应答丢失 → 屏幕期望另一块号 → 一直重发同块号被丢）。
+                    // 与旧版"每 3 次盲目 toggle"的本质区别：
+                    //   1) 只有确认重发无望后才翻转【一次】；
+                    //   2) 若翻转后仍无应答，会翻回原块号再试，绝不持续用错块号。
+                    //   3) 屏幕的 I-block/R 应答会自然重新同步 s_block_number。
+                    // A1 屏不超时，整段逻辑零触发，成功路径不受任何影响。
+                    resync_count++;
+                    s_block_number ^= 1;
+                    chunk_retries = 0;
+                    memcpy(tx_frame, orig_tx_frame, orig_tx_len);
+                    tx_frame[0] = (0x02 | (s_block_number & 0x01)) | (orig_tx_frame[0] & 0x10);
+                    tx_len = orig_tx_len;
+                    printf("[ISODEP-DIAG] active-resync %d/%d: toggle blk=%d (base=%d)\n",
+                           resync_count, max_resync, s_block_number, base_block);
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                    continue;
                 }
-                // 标准 ISO-DEP 超时重传：重发【相同块号】的 I-block。
-                // 绝不能切换块号——屏幕端若已收下该帧，会以 R(ACK) 应答；
-                // 切换块号会被判定为块序号错乱，直接返回 6986（屏幕复位失败）。
-                // A1 屏不超时故不受影响，A0 屏一超时就踩中，这是"只有 A0 卡"的根因。
+                // 标准 ISO-DEP 超时重传：先重发【相同块号】的 I-block。
                 memcpy(tx_frame, orig_tx_frame, orig_tx_len);
                 tx_len = orig_tx_len;
                 vTaskDelay(pdMS_TO_TICKS(50));
