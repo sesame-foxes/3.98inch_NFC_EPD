@@ -307,11 +307,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
     uint32_t pkt_ms_max = 0;
     uint64_t pkt_ms_sum = 0;
     uint32_t pkt_ms_cnt = 0;
-    // 块间隙自适应：每次检测到"欠压自复位"，就把间隙翻倍重来一次。
-    // 依据 monitor_log9：每次重连都只能再传 15~20 包（约 3s）就再次复位，
-    // 说明这是固定能量预算被耗尽，而不是随机丢帧。与其反复烧写试参数，
-    // 不如让固件自己按实测收敛：400 → 800 → 1200ms 封顶。
-    uint32_t block_gap_ms = EPD_D3_BLOCK_GAP_MS;
+    // 块间就绪门控统计：这是"屏幕写一块到底要多久"的实测数据，
+    // 也是判断能否把大图传输压缩到可接受时长的唯一依据。
+    uint32_t gate_ms_max = 0;
+    uint64_t gate_ms_sum = 0;
+    uint32_t gate_ms_cnt = 0;
 
     while (pkt_index < s_packet_count) {
         if (ram_off + 7 > s_total_wire_bytes) {
@@ -462,15 +462,42 @@ static void nfc_refresh_worker_task(void *pvParameters)
             s_progress_percent = p;
             snprintf(s_status_msg, sizeof(s_status_msg), "正在传输分包: %d/%d (%d%%)...",
                      pkt_index, s_packet_count, pkt_index * 100 / s_packet_count);
-            printf("[EPD Driver] Image Transfer: %3d/%d packets (%.1f%%) ack avg=%lums max=%lums\n",
+            printf("[EPD Driver] Image Transfer: %3d/%d packets (%.1f%%) ack avg=%lums max=%lums gate avg=%lums max=%lums\n",
                    pkt_index, s_packet_count, (float)pkt_index * 100.0f / s_packet_count,
                    (unsigned long)(pkt_ms_cnt ? (uint32_t)(pkt_ms_sum / pkt_ms_cnt) : 0),
-                   (unsigned long)pkt_ms_max);
+                   (unsigned long)pkt_ms_max,
+                   (unsigned long)(gate_ms_cnt ? (uint32_t)(gate_ms_sum / gate_ms_cnt) : 0),
+                   (unsigned long)gate_ms_max);
             fflush(stdout);
         }
 
         if (is_last_in_block) {
-            vTaskDelay(pdMS_TO_TICKS(block_gap_ms));
+            // ===== 块间就绪门控（取代固定盲等 2 秒）=====
+            // 屏幕对"这一块写完了吗"的回答就在 DE 里：报 IDLE 就立刻发下一块，
+            // 只在它真的忙时才等。间隙随屏幕真实处理速度自适应，不随图大小线性恶化。
+            uint32_t waited = 0;
+            bool ready = false;
+            bool de_answered = false;
+            while (waited < EPD_BLOCK_READY_MAX_MS) {
+                uint8_t st = 0xFF;
+                if (epd_query_de_to(&st, EPD_BLOCK_READY_DE_TO_MS)) {
+                    de_answered = true;
+                    if (st == 0x00) { ready = true; break; }
+                }
+                vTaskDelay(pdMS_TO_TICKS(EPD_BLOCK_READY_POLL_MS));
+                waited += EPD_BLOCK_READY_POLL_MS;
+            }
+            if (!de_answered) {
+                // DE 完全不应答：退回保守盲等，避免异常态把屏幕拖死
+                printf("\n[EPD GATE] DE silent -> fallback fixed %dms gap\n", EPD_D3_BLOCK_GAP_MS);
+                vTaskDelay(pdMS_TO_TICKS(EPD_D3_BLOCK_GAP_MS));
+                waited = EPD_D3_BLOCK_GAP_MS;
+            } else if (!ready) {
+                printf("\n[EPD GATE] block still BUSY after %lums -> releasing\n", (unsigned long)waited);
+            }
+            gate_ms_sum += waited;
+            gate_ms_cnt++;
+            if (waited > gate_ms_max) gate_ms_max = waited;
         } else {
             vTaskDelay(pdMS_TO_TICKS(EPD_D3_SUBPACKET_GAP_MS));
         }
@@ -480,10 +507,12 @@ static void nfc_refresh_worker_task(void *pvParameters)
     }
 
     if (!fatal) {
-        printf("[EPD TIMING] D3 传图完成：%d 包，应答耗时 avg=%lums max=%lums（即屏幕提交一块的实际耗时）\n",
+        printf("[EPD TIMING] D3 传图完成：%d 包，应答 avg=%lums max=%lums，块间门控 avg=%lums max=%lums\n",
                s_packet_count,
                (unsigned long)(pkt_ms_cnt ? (uint32_t)(pkt_ms_sum / pkt_ms_cnt) : 0),
-               (unsigned long)pkt_ms_max);
+               (unsigned long)pkt_ms_max,
+               (unsigned long)(gate_ms_cnt ? (uint32_t)(gate_ms_sum / gate_ms_cnt) : 0),
+               (unsigned long)gate_ms_max);
         fflush(stdout);
     }
 

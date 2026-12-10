@@ -29,6 +29,16 @@ extern "C" {
 #define EPD_D3_SUBPACKET_GAP_MS 12
 #define EPD_D3_BLOCK_GAP_MS     2000
 
+// 【块间就绪门控 · 2026-12-11 02:3x 引入，取代"固定盲等 2 秒"】
+// 之前的问题：每块发完盲等 EPD_D3_BLOCK_GAP_MS，屏幕 55ms 就能应答，却被白等 2 秒。
+// 本次 56 包要 112 秒、大图 476 包要 16 分钟，完全不可用。
+// 改法：块末包收到 9000 后，改为轮询 CMD_DE —— 屏幕报 IDLE 就立刻发下一块，
+// 只在它真的忙时才等。这样间隙自适应到屏幕真实处理速度，不随包数线性恶化。
+// 上限 MAX_MS 用于兜底；查询失败则退化为固定 GAP_MS 盲等（保守路径）。
+#define EPD_BLOCK_READY_MAX_MS   2500
+#define EPD_BLOCK_READY_POLL_MS  100
+#define EPD_BLOCK_READY_DE_TO_MS 400
+
 // 【已废弃】周期性 500ms 纯载波回血：
 // 实测 A0 屏在第 32 包回血后立刻 rx_len=0(TIMEOUT) 且块号停摆（AGC 正常，非欠压），
 // 说明屏幕在无调制间隙超过 FWT 后已丢弃 ISO-DEP 接收状态。
@@ -80,6 +90,8 @@ bool epd_authenticate(void);
 bool epd_transfer_packets(const epd_packet_t *packets, int count);
 bool epd_trigger_refresh(uint16_t power_ms, bool official_check);
 bool epd_query_de(uint8_t *status);      // DE 忙状态查询：true=响应有效, status 1=忙 0=空闲
+// 带超时的 DE 查询：块间"就绪门控"用短超时（400ms），避免屏幕忙不应答时白等 1.5s×N 次
+bool epd_query_de_to(uint8_t *status, uint32_t timeout_ms);
 // 本次流程中是否曾观察到屏幕报告 BUSY（由护航/DE 轮询期间记录）。
 // 上层用它判断"忙→空闲"这个转换是否真的发生过，避免重复从零计数导致误判未确认。
 bool epd_refresh_was_busy(void);

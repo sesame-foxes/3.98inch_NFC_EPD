@@ -211,15 +211,19 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
     return true;
 }
 
-bool epd_query_de(uint8_t *status) {
+bool epd_query_de_to(uint8_t *status, uint32_t timeout_ms) {
     uint8_t resp[16];
-    int len = isodep_transceive(CMD_DE, sizeof(CMD_DE), resp, sizeof(resp), 1500);
+    int len = isodep_transceive(CMD_DE, sizeof(CMD_DE), resp, sizeof(resp), timeout_ms);
     if (len < 3) return false;
     uint16_t sw = ((uint16_t)resp[len - 2] << 8) | resp[len - 1];
     if (sw != 0x9000) return false;
     if (resp[0] != 0x00 && resp[0] != 0x01) return false;
     if (status) *status = resp[0];
     return true;
+}
+
+bool epd_query_de(uint8_t *status) {
+    return epd_query_de_to(status, 1500);
 }
 
 // 本次流程中是否曾观察到 BUSY。上层（Stage 6.5）据此判断"忙→空闲"是否真的发生过。
