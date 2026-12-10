@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 
 static spi_device_handle_t s_spi_dev = NULL;
+static bool s_hal_ready = false;
 
 static bool wait_busy_level(int level, uint32_t timeout_ms) {
     int64_t start = esp_timer_get_time();
@@ -268,5 +269,10 @@ bool pn5180_hal_init(void) {
     pn5180_write_register(REG_IRQ_CLEAR, 0xFFFFFFFFUL);
     pn5180_load_rf_config(0x00, 0x80);
 
-    return pn5180_rf_field_on();
+    s_hal_ready = pn5180_rf_field_on();
+    return s_hal_ready;
+}
+
+bool pn5180_hal_is_ready(void) {
+    return s_hal_ready;
 }

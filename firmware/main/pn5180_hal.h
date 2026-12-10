@@ -53,10 +53,11 @@ extern "C" {
 #define IRQ_IDLE                    (1UL << 2)
 #define IRQ_TX_RFON                 (1UL << 9)
 
-#define PN5180_BUSY_TIMEOUT_MS      25
+#define PN5180_BUSY_TIMEOUT_MS      100
 
 // Core HAL API
 bool pn5180_hal_init(void);
+bool pn5180_hal_is_ready(void);
 bool pn5180_command(const uint8_t *tx, uint8_t tx_len, uint8_t *rx, uint8_t rx_len);
 bool pn5180_read_register(uint8_t reg, uint32_t *val);
 bool pn5180_write_register(uint8_t reg, uint32_t val);

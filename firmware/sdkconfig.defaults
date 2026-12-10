@@ -10,3 +10,7 @@ CONFIG_ESP32C3_DEFAULT_CPU_FREQ_160=y
 
 # FreeRTOS 1000Hz tick
 CONFIG_FREERTOS_HZ=1000
+
+# 将默认 PHY 初始化数据编译进固件，不再依赖 phy_init 分区
+# （出厂一键烧录脚本只写 bootloader/分区表/app，不会写 phy_init 分区）
+CONFIG_ESP_PHY_INIT_DATA_IN_PARTITION=n

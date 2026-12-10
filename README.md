@@ -218,6 +218,7 @@ flowchart LR
 ### 途径三：ESP-IDF 源码开发与二次编译
 
 - **工具链要求**：ESP-IDF v5.x / v6.x（已在 ESP-IDF v6.1.0 编译验证；`sdkconfig.defaults` 已预设 esp32c3 目标及 160MHz 主频配置）
+- **免环境云端编译 (GitHub Actions)**：本项目自带 `.github/workflows/build-firmware.yml`，把代码上传到 GitHub 后会自动用官方 `espressif/idf:v6.1` 镜像编译。在 Actions 页面下载 `esp32c3-epd-nfc-firmware` 产物，解压得到 `bootloader.bin` / `partition-table.bin` / `pn5180_epd_driver.bin` 和烧录脚本，运行 `flash_firmware.py` 即可。
 - **编译与烧录命令**：
   ```bash
   cd firmware
@@ -229,6 +230,21 @@ flowchart LR
   固件内置了串口非阻塞控制台监听：
   - 输入 `r` 或 `R`：重新触发刷入当前 RAM 缓冲区中驻留的图像；
   - 输入 `u` 或 `U`：启动串口十六进制流直传模式，将外部点阵数据直写 112KB RAM 缓冲区并触发刷新。
+
+---
+
+## 故障排查：烧录后搜不到 Wi-Fi 热点 `EPD-3.98-NFC`
+
+固件已修复以下两个会导致热点不出现的问题（源码与 `sdkconfig.defaults` 中）：
+
+1. **PN5180 初始化失败会阻塞 Wi-Fi**：旧版 `main.c` 在 PN5180 初始化失败时进入死循环，导致 `wifi_portal_start()` 永不执行。现已改为**先启动 SoftAP 再初始化 NFC**，NFC 失败只告警、不再阻塞热点；网页端刷屏会提示「NFC 射频前端未就绪」。
+2. **缺少 `phy_init` 分区数据**：分区表包含 `phy_init`（0xf000），但一键烧录脚本只写 bootloader/分区表/app。现已在 `sdkconfig.defaults` 关闭 `CONFIG_ESP_PHY_INIT_DATA_IN_PARTITION`，让 PHY 初始化数据编译进 app，不再依赖该分区。
+
+若使用旧版出厂固件，可打开串口监视器观察启动日志定位：
+- 出现 `PN5180 Hardware Initialization Failed!` 后无输出 → 命中问题 1；
+- 出现 `Wi-Fi SoftAP started` 仍无热点 → 命中问题 2（需重新编译或补烧 `phy_init_data.bin`）。
+
+> 注意：修改 `sdkconfig.defaults` 后需删除旧 `firmware/sdkconfig` 与 `firmware/build` 再执行 `idf.py build`，否则新配置不会生效。
 
 ---
 

@@ -114,16 +114,17 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
 
-    // 2. 初始化 PN5180 射频硬件并默认关闭天线场 (杜绝开机误刷与发热)
-    if (!pn5180_hal_init()) {
-        ESP_LOGE(TAG, "PN5180 Hardware Initialization Failed!");
-        while (1) vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-    pn5180_rf_field_off();
-    ESP_LOGI(TAG, "PN5180 HAL initialized, RF field is OFF.");
-
-    // 3. 启动独立 Wi-Fi SoftAP 与嵌入式 Web 工作台
+    // 2. 优先启动独立 Wi-Fi SoftAP 与嵌入式 Web 工作台（保证管理入口不受 NFC 硬件状态影响）
     wifi_portal_start();
+
+    // 3. 初始化 PN5180 射频硬件并默认关闭天线场 (杜绝开机误刷与发热)
+    //    失败时只告警，Web 工作台保持可用；刷屏入口会单独拒绝操作。
+    if (!pn5180_hal_init()) {
+        ESP_LOGE(TAG, "PN5180 Hardware Initialization Failed! Web UI stays available, NFC refresh disabled.");
+    } else {
+        pn5180_rf_field_off();
+        ESP_LOGI(TAG, "PN5180 HAL initialized, RF field is OFF.");
+    }
 
     printf("\n==========================================================\n");
     printf("  [READY] 设备已就绪！您可以通过以下方式使用：\n");

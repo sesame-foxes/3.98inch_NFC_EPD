@@ -128,6 +128,15 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 /* ----------------- NFC 物理电泳单次刷屏后台任务 (纯 RAM 内存零拷贝直传) ----------------- */
 static void nfc_refresh_worker_task(void *pvParameters)
 {
+    if (!pn5180_hal_is_ready()) {
+        snprintf(s_status_msg, sizeof(s_status_msg), "NFC 射频前端未就绪（PN5180 初始化失败），无法刷屏！");
+        s_refresh_error = true;
+        s_refresh_busy = false;
+        ESP_LOGE(TAG, "Refresh aborted: PN5180 hardware is not ready.");
+        vTaskDelete(NULL);
+        return;
+    }
+
     printf("\n==========================================================\n");
     printf("  [NFC Auto-Escort] 开始执行墨水屏单次物理刷屏护航 (RAM 内存直传 %d 分包)...\n", s_packet_count);
     printf("==========================================================\n");
@@ -387,6 +396,11 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
         return ESP_OK;
     }
 
+    if (!pn5180_hal_is_ready()) {
+        httpd_resp_sendstr(req, "{\"ok\":false,\"msg\":\"NFC 射频前端未就绪，请检查 PN5180 接线与供电！\"}");
+        return ESP_OK;
+    }
+
     // 1. 接收数据直接存入 112KB 动态 DRAM 静态内存缓冲区
     int received = 0;
     while (received < total_len) {
@@ -447,6 +461,9 @@ uint8_t *wifi_portal_get_ram_buf(void)
 
 bool wifi_portal_start_ram_refresh(int total_len)
 {
+    if (!pn5180_hal_is_ready()) {
+        return false;
+    }
     if (s_refresh_busy || total_len <= 0 || total_len > EPD_RAM_MAX_LEN) {
         return false;
     }
@@ -481,6 +498,9 @@ bool wifi_portal_start_ram_refresh(int total_len)
 // 触发 RAM 缓冲区中已上传图像的再次刷入 (供串口 'r' 快捷重刷使用)
 bool wifi_portal_trigger_ram_refresh(void)
 {
+    if (!pn5180_hal_is_ready()) {
+        return false;
+    }
     if (s_refresh_busy || s_packet_count <= 0 || s_total_wire_bytes <= 0) {
         return false;
     }
