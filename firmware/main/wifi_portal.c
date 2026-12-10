@@ -133,14 +133,14 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 // 800ms -> 3000ms，1500ms -> 5000ms（与权威实现对齐）。
 #define EPD_PKT_TIMEOUT_MS        3000
 #define EPD_PKT_TIMEOUT_LAST_MS   5000
-// 包级尝试：传输层内部已做同块号重发，这里 2 轮足够；超时一次就是 5s，
+// 包级尝试：传输层内部已做同块号重发，这里 3 轮足够；超时一次就是 5s，
 // 再多轮只是把"屏幕正在提交"拖成"屏幕彻底失步"。
-#define EPD_PKT_ATTEMPTS          2
+// 【2026-12-11 03:0x】由 2 提到 3：删掉 DE 探活后，重发本身就是唯一的探活手段，
+// 多给一轮可以在"屏幕只是慢"的情况下保住会话，不必重建（重建要重传整块）。
+#define EPD_PKT_ATTEMPTS          3
 // 重发前的纯载波间隔：屏幕忙时不连发，避免把半接收的帧塞进它正在提交的窗口
 #define EPD_PKT_RETRY_GAP_MS      300
 #define EPD_PKT_BLOCKHEAD_RETRY_GAP_MS 300
-// DE 探活成功（屏幕只是忙）时允许额外重发的次数：这条路径不重建会话，代价极低
-#define EPD_PKT_ALIVE_RETRIES     6
 // 6 -> 8：允许"自适应块间隙 400→800→1200"这三级收敛各失败一次还有余量
 // 断点续传模式下需要更多轮：实测单次会话续航 16~30 包，56 包约需 2~4 个会话，
 // 留 15 次余量（每多轮成本仅 3.8s 重建 + 3s 预充）。
@@ -337,11 +337,6 @@ static void nfc_refresh_worker_task(void *pvParameters)
     uint32_t pkt_ms_max = 0;
     uint64_t pkt_ms_sum = 0;
     uint32_t pkt_ms_cnt = 0;
-    // 块间就绪门控统计：这是"屏幕写一块到底要多久"的实测数据，
-    // 也是判断能否把大图传输压缩到可接受时长的唯一依据。
-    uint32_t gate_ms_max = 0;
-    uint64_t gate_ms_sum = 0;
-    uint32_t gate_ms_cnt = 0;
 
     while (pkt_index < s_packet_count) {
         if (ram_off + 7 > s_total_wire_bytes) {
@@ -364,7 +359,6 @@ static void nfc_refresh_worker_task(void *pvParameters)
         bool pkt_success = false;
         bool session_broken = false;
         uint32_t timeout = is_last_in_block ? EPD_PKT_TIMEOUT_LAST_MS : EPD_PKT_TIMEOUT_MS;
-        int alive_retries = 0;   // "屏幕探活成功、只是忙"的重发次数上限
 
         for (int attempt = 0; attempt < EPD_PKT_ATTEMPTS; attempt++) {
             int64_t t0 = esp_timer_get_time();
@@ -396,28 +390,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 break;
             }
 
-            // ===== 关键：先探活，再决定"重发"还是"重建会话" =====
-            // 以前只要一次无应答就直接重建会话，代价是整幅图从第 1 包重传；
-            // 但如果屏幕只是还在提交上一块（忙），会话其实是好的，重建纯属浪费。
-            // DE 查询（F0 DE 00 00 01）走同一条 ISO-DEP 通道：
-            //   能应答 => ISO-DEP 会话存活，屏幕只是忙，原块号重发即可；
-            //   不应答 => 连 5 字节都发不出/收不到，会话确实死了，才重建。
-            if (len == ISODEP_RC_NO_RESPONSE || len < 0) {
-                uint8_t de_state = 0xFF;
-                if (epd_query_de(&de_state)) {
-                    printf("\n  [EPD PROBE] DE answered 0x%02X -> screen alive, retransmitting block %d\n",
-                           de_state, pkt_ptr[5]);
-                    if (de_state == 0x01) vTaskDelay(pdMS_TO_TICKS(EPD_PKT_RETRY_GAP_MS));
-                    if (alive_retries++ < EPD_PKT_ALIVE_RETRIES) {
-                        attempt--;      // 探活成功不消耗包级重试配额
-                    }
-                    continue;   // 会话存活：不重建、不退回第 1 包
-                }
-                printf("\n  [EPD PROBE] DE no answer -> ISO-DEP session dead\n");
-                session_broken = true;
-                break;
-            }
-
+            // ===== 探活：原块号重发，不再用 DE =====
+            // 【2026-12-11 03:0x 删除 DE 探活】传图阶段 DE 一律不应答（见下方块间隙注释），
+            // 拿它当"会话是否存活"的判据，会把活着的会话一律判死，直接跳到重建。
+            // 正确的探活就是协议本身：卡若还活着，同一块号重发必回 9000 / R(ACK) / 6986；
+            // 全部尝试都无应答，才说明会话真的死了，此时才重建。
             vTaskDelay(pdMS_TO_TICKS(EPD_PKT_RETRY_GAP_MS));
         }
 
@@ -495,42 +472,26 @@ static void nfc_refresh_worker_task(void *pvParameters)
             s_progress_percent = p;
             snprintf(s_status_msg, sizeof(s_status_msg), "正在传输分包: %d/%d (%d%%)...",
                      pkt_index, s_packet_count, pkt_index * 100 / s_packet_count);
-            printf("[EPD Driver] Image Transfer: %3d/%d packets (%.1f%%) ack avg=%lums max=%lums gate avg=%lums max=%lums\n",
+            printf("[EPD Driver] Image Transfer: %3d/%d packets (%.1f%%) ack avg=%lums max=%lums gap=%dms\n",
                    pkt_index, s_packet_count, (float)pkt_index * 100.0f / s_packet_count,
                    (unsigned long)(pkt_ms_cnt ? (uint32_t)(pkt_ms_sum / pkt_ms_cnt) : 0),
-                   (unsigned long)pkt_ms_max,
-                   (unsigned long)(gate_ms_cnt ? (uint32_t)(gate_ms_sum / gate_ms_cnt) : 0),
-                   (unsigned long)gate_ms_max);
+                   (unsigned long)pkt_ms_max, EPD_D3_BLOCK_GAP_MS);
             fflush(stdout);
         }
 
         if (is_last_in_block) {
-            // ===== 块间就绪门控（取代固定盲等 2 秒）=====
-            // 屏幕对"这一块写完了吗"的回答就在 DE 里：报 IDLE 就立刻发下一块，
-            // 只在它真的忙时才等。间隙随屏幕真实处理速度自适应，不随图大小线性恶化。
-            uint32_t waited = 0;
-            bool ready = false;
-            bool de_answered = false;
-            while (waited < EPD_BLOCK_READY_MAX_MS) {
-                uint8_t st = 0xFF;
-                if (epd_query_de_to(&st, EPD_BLOCK_READY_DE_TO_MS)) {
-                    de_answered = true;
-                    if (st == 0x00) { ready = true; break; }
-                }
-                vTaskDelay(pdMS_TO_TICKS(EPD_BLOCK_READY_POLL_MS));
-                waited += EPD_BLOCK_READY_POLL_MS;
-            }
-            if (!de_answered) {
-                // DE 完全不应答：退回保守盲等，避免异常态把屏幕拖死
-                printf("\n[EPD GATE] DE silent -> fallback fixed %dms gap\n", EPD_D3_BLOCK_GAP_MS);
-                vTaskDelay(pdMS_TO_TICKS(EPD_D3_BLOCK_GAP_MS));
-                waited = EPD_D3_BLOCK_GAP_MS;
-            } else if (!ready) {
-                printf("\n[EPD GATE] block still BUSY after %lums -> releasing\n", (unsigned long)waited);
-            }
-            gate_ms_sum += waited;
-            gate_ms_cnt++;
-            if (waited > gate_ms_max) gate_ms_max = waited;
+            // ===== 块间充电间隙（固定 2000ms）=====
+            // 【2026-12-11 03:0x 实测回归 · 彻底删除 DE 门控】
+            // 上一版把这里改成"轮询 CMD_DE，报 IDLE 就立刻发下一块"。实测是灾难性的：
+            // monitor_test1.txt 里从第 1 块起，每次块末都是 10~15 次 tx_len=6 的 DE 帧
+            // 全部无应答（irq=0x4006，RX 位根本没置），紧接着发的 D3 也必然 TIMEOUT，
+            // 会话当场判死 —— 原本能跑 12~16 包的链路被压到 1~3 个块就断。
+            //
+            // 原因不是储能，而是【DE 在传图阶段根本不是合法命令】：
+            // 屏幕在收 D3 时状态机只认"下一个 D3 续包"，插进去的 DE 是野命令；
+            // DE 只在 D4 提交之后（刷新推进阶段）才有意义，那时它才回 00/01。
+            // 结论：块间只能靠固定充电间隙，不要再引入任何"查询式"门控。
+            vTaskDelay(pdMS_TO_TICKS(EPD_D3_BLOCK_GAP_MS));
         } else {
             vTaskDelay(pdMS_TO_TICKS(EPD_D3_SUBPACKET_GAP_MS));
         }
@@ -540,12 +501,10 @@ static void nfc_refresh_worker_task(void *pvParameters)
     }
 
     if (!fatal) {
-        printf("[EPD TIMING] D3 传图完成：%d 包，应答 avg=%lums max=%lums，块间门控 avg=%lums max=%lums\n",
+        printf("[EPD TIMING] D3 传图完成：%d 包，应答 avg=%lums max=%lums，块间充电间隙 %dms\n",
                s_packet_count,
                (unsigned long)(pkt_ms_cnt ? (uint32_t)(pkt_ms_sum / pkt_ms_cnt) : 0),
-               (unsigned long)pkt_ms_max,
-               (unsigned long)(gate_ms_cnt ? (uint32_t)(gate_ms_sum / gate_ms_cnt) : 0),
-               (unsigned long)gate_ms_max);
+               (unsigned long)pkt_ms_max, EPD_D3_BLOCK_GAP_MS);
         fflush(stdout);
     }
 

@@ -29,15 +29,17 @@ extern "C" {
 #define EPD_D3_SUBPACKET_GAP_MS 12
 #define EPD_D3_BLOCK_GAP_MS     2000
 
-// 【块间就绪门控 · 2026-12-11 02:3x 引入，取代"固定盲等 2 秒"】
-// 之前的问题：每块发完盲等 EPD_D3_BLOCK_GAP_MS，屏幕 55ms 就能应答，却被白等 2 秒。
-// 本次 56 包要 112 秒、大图 476 包要 16 分钟，完全不可用。
-// 改法：块末包收到 9000 后，改为轮询 CMD_DE —— 屏幕报 IDLE 就立刻发下一块，
-// 只在它真的忙时才等。这样间隙自适应到屏幕真实处理速度，不随包数线性恶化。
-// 上限 MAX_MS 用于兜底；查询失败则退化为固定 GAP_MS 盲等（保守路径）。
-#define EPD_BLOCK_READY_MAX_MS   2500
-#define EPD_BLOCK_READY_POLL_MS  100
-#define EPD_BLOCK_READY_DE_TO_MS 400
+// 【已废弃 · 2026-12-11 03:0x 实测证伪】块间 DE 就绪门控。
+// 02:3x 曾把固定盲等改成"块末轮询 CMD_DE，报 IDLE 就立刻发下一块，间隙自适应"，
+// 理由是"屏幕 55ms 就能应答，白等 2 秒太浪费"。
+// 实测（monitor_test1.txt）证明这条路是错的：传图阶段屏幕对 DE 【完全不答】——
+// 每次块末 10~15 个 6 字节 DE 帧全部 irq=0x4006（RX 位没置），紧接着的 D3 也必然
+// TIMEOUT，会话当场判死；原本能跑 12~16 包的链路被压到 1~3 块就断。
+// 屏幕上电到 D4 提交之间，状态机只认 D3 续包，DE 是野命令；DE 只在刷新推进阶段有意义。
+// 结论：块间只能用固定充电间隙 EPD_D3_BLOCK_GAP_MS，禁止任何查询式门控。
+// #define EPD_BLOCK_READY_MAX_MS   2500
+// #define EPD_BLOCK_READY_POLL_MS  100
+// #define EPD_BLOCK_READY_DE_TO_MS 400
 
 // 【已废弃】周期性 500ms 纯载波回血：
 // 实测 A0 屏在第 32 包回血后立刻 rx_len=0(TIMEOUT) 且块号停摆（AGC 正常，非欠压），
