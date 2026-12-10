@@ -296,12 +296,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
             vTaskDelay(pdMS_TO_TICKS(EPD_D3_SUBPACKET_GAP_MS));
         }
 
-        // 周期性纯载波回血：保持射频场、暂停数据，给无源屏储能电容充电
-        if ((i + 1) % EPD_RECHARGE_EVERY_N == 0 && (i + 1) < s_packet_count) {
-            vTaskDelay(pdMS_TO_TICKS(EPD_RECHARGE_MS));
-            printf("[EPD Driver] 纯载波回血 %dms (%d/%d)...\n",
-                   EPD_RECHARGE_MS, i + 1, s_packet_count);
-        }
+        // 不做长时间纯载波暂停（原 500ms 回血已移除）：
+        // A0 屏在超过 FWT 的无调制间隙后会丢失 ISO-DEP 接收状态，回血后第一包
+        // 即 TIMEOUT 且块号停摆（rx_len=0, pcb=0x02, AGC 正常）。前 32 包无回血
+        // 也全部成功，证明毫秒级分包间隔已足够储能。权威实现 PanelProtocol.java
+        // 同样只在分包间 pause 数毫秒后连续发送。A1 本就不依赖此暂停，移除无影响。
     }
 
     // Stage 4.5: Saturate MLCC Energy Reservoir
