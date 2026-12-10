@@ -150,6 +150,14 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
         attempt++;
         int len = isodep_transceive(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout);
         if (len < 2) {
+            // D4 触发高压电泳后，屏幕回 S(WTX) 表示命令已收下并进入刷新，
+            // 随后电荷泵升压期间会停止 APDU 应答——这是预期行为，不应死等 9000。
+            // 收到过 WTX 即视为 D4 已被接受，交由 Stage6 纯载波护航 + DE 查询确认完成。
+            if (isodep_last_saw_wtx()) {
+                printf("[EPD Driver] D4 accepted (S(WTX) received, screen entering HV refresh). Proceeding to escort.\n");
+                final_sw = 0x9000;
+                break;
+            }
             printf("[EPD Driver] D4 transceive failed on attempt %d\n", attempt);
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;

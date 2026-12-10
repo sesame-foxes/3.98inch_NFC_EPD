@@ -8,10 +8,15 @@
 #include "freertos/task.h"
 
 static uint8_t s_block_number = 0;
+static bool s_saw_wtx = false;   // 最近一次 transceive 是否收到过 S(WTX)
 #define MAX_TX_INF 240
 
 void isodep_reset_block_number(void) {
     s_block_number = 0;
+}
+
+bool isodep_last_saw_wtx(void) {
+    return s_saw_wtx;
 }
 
 const char* isodep_sw_string(uint16_t sw) {
@@ -96,6 +101,7 @@ bool isodep_rats(uint8_t *ats, int *ats_len) {
 }
 
 int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uint16_t resp_max_len, uint32_t timeout_ms) {
+    s_saw_wtx = false;  // 每次调用重新统计
     size_t offset = 0;
     while (offset < apdu_len || apdu_len == 0) {
         size_t chunk_len = apdu_len - offset;
@@ -161,6 +167,7 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
 
             // S(WTX)
             if ((rx_frame[0] & 0xF7) == 0xF2) {
+                s_saw_wtx = true;   // 屏幕确认收到命令并声明进入处理/刷新
                 wtx_count++;
                 if (wtx_count > 80) return -2;
                 uint8_t wtxm = rx_frame[1] & 0x3F;
