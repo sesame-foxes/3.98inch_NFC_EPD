@@ -187,7 +187,11 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
     int attempt = 0;
     uint16_t final_sw = 0;
 
-    while (attempt < 3) {
+    // 【2026-12-11 03:3x】内部重试 3 -> 2 轮。
+    // 上层现在会做"换 power 档位 + 复场充电"的多轮尝试，这里再叠 3 轮会让单次失败
+    // 最坏拖到 3×16s=48s，多个档位一叠加就超过两分钟。实测无应答（卡掉电）时
+    // 原地重发从来没有救回来过——救回来的都是"复场"（关场→开场），那是上层的活。
+    while (attempt < 2) {
         attempt++;
         // 【重要·2026-12-11 对齐 huawei-epd-pn532】S(WTX) 绝不算成功。
         // 官方实现（epd_writer.py）对 D4 是 require_success 语义：必须等到 9000，
@@ -211,7 +215,7 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
         }
         if (final_sw == 0x6986 || final_sw == 0x68C6) {
             // 屏幕明确拒绝（还在刷上一次/序列错）：这属于"没开始刷"，重发一次安全。
-            printf("[EPD Driver] Screen reported %04X (Busy refreshing), retrying D4 (%d/3)...\n", final_sw, attempt);
+            printf("[EPD Driver] Screen reported %04X (Busy refreshing), retrying D4 (%d/2)...\n", final_sw, attempt);
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }

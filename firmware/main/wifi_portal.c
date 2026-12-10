@@ -535,19 +535,54 @@ static void nfc_refresh_worker_task(void *pvParameters)
     }
 
     // Stage 4.5: Saturate MLCC Energy Reservoir
-    printf("\n[Stage 4.5] 点阵传输完成，纯载波为 MLCC 升压电容充能 (2000ms)...\n");
-    snprintf(s_status_msg, sizeof(s_status_msg), "数据传输完成，为高压升压泵蓄能 (2000ms)...");
+    // 【2026-12-11 03:3x】2000 -> 5000ms。实测 A0 在 D4 那一刻的表现是：
+    //   卡片先回一个 S(WTX)（"命令已收下，给我更多时间"），然后【彻底沉默】16 秒，
+    //   事后再用 D1 探针也 DEAD —— 说明它不是"拒绝刷新"，而是在高压泵启动的
+    //   电流冲击下直接掉电了（A1 同样的固件同样的参数能过）。
+    // D4 之前的纯载波时间越长，储能电容越满，越有可能扛住那一瞬间的冲击。
+    printf("\n[Stage 4.5] 点阵传输完成，纯载波为 MLCC 升压电容充能 (5000ms)...\n");
+    snprintf(s_status_msg, sizeof(s_status_msg), "数据传输完成，为高压升压泵蓄能 (5000ms)...");
     s_progress_percent = 82;
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    vTaskDelay(pdMS_TO_TICKS(5000));
 
     // Stage 5: Trigger Refresh (D4)
-    // 上电等待从 2000ms 提到 6000ms（权威实现默认值）：A0 屏耦合偏弱（AGC≈200）时，
-    // 2 秒预充撑不住高压泵启动，表现为"数据传完了但画面不动"。
-    printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4: Precharge=%dms)...\n", EPD_D4_POWER_MS);
-    snprintf(s_status_msg, sizeof(s_status_msg), "正在触发高压电泳刷新 (D4 预充 %d ms)...", EPD_D4_POWER_MS);
-    s_progress_percent = 85;
-    if (!epd_trigger_refresh(EPD_D4_POWER_MS, false)) {
-        printf("[ERROR] 触发刷新指令响应失败！\n");
+    //
+    // 【2026-12-11 03:3x】D4 power 扫描：D4 第 3 字节是 `0x80 | (power_ms/100)`，
+    // 官方实现允许 100~12700ms，是个【每块屏各自的旋钮】，不是一个固定真理。
+    // 逻辑推断：预充时间越长，高压泵连续抽流的窗口越长；对于储能本来就紧的 A0，
+    // 6000ms 可能正好长到让它撑不住，短窗口反而有机会在掉电前把泵拉起来。
+    // 所以这里按 6000 → 3000 → 1500 逐级降档试，每次失败都先复场充电再试下一档。
+    // 一次运行就能把"A0 到底吃哪个值"试出来，日志会写清楚是哪一档成功的。
+    static const uint16_t d4_power_trials[] = { EPD_D4_POWER_MS, 3000, 1500 };
+    const int d4_trial_count = (int)(sizeof(d4_power_trials) / sizeof(d4_power_trials[0]));
+    bool d4_ok = false;
+    for (int t = 0; t < d4_trial_count; t++) {
+        if (t > 0) {
+            printf("\n[EPD D4] 上一档 power=%dms 无果（屏幕掉电），复场充电后换 power=%dms 再试...\n",
+                   d4_power_trials[t - 1], d4_power_trials[t]);
+            snprintf(s_status_msg, sizeof(s_status_msg),
+                     "正在换预充档位重试 D4 (%dms)...", d4_power_trials[t]);
+            if (!nfc_session_recover(&info, t)) {
+                printf("[EPD D4] 复场失败，跳过 power=%dms 这一档\n", d4_power_trials[t]);
+                continue;
+            }
+            // 复场后重新灌满储能，再给一次 5 秒纯载波
+            vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+        printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4 trial %d/%d: Precharge=%dms)...\n",
+               t + 1, d4_trial_count, d4_power_trials[t]);
+        snprintf(s_status_msg, sizeof(s_status_msg),
+                 "正在触发高压电泳刷新 (D4 预充 %d ms，第 %d/%d 档)...",
+                 d4_power_trials[t], t + 1, d4_trial_count);
+        s_progress_percent = 85;
+        d4_ok = epd_trigger_refresh(d4_power_trials[t], false);
+        if (d4_ok) {
+            printf("[EPD D4] power=%dms 触发成功。\n", d4_power_trials[t]);
+            break;
+        }
+    }
+    if (!d4_ok) {
+        printf("[ERROR] 触发刷新指令响应失败（已试 %d 档 power 全部无果）！\n", d4_trial_count);
         snprintf(s_status_msg, sizeof(s_status_msg), "触发刷新指令响应失败！");
         s_refresh_error = true;
         s_refresh_busy = false;
