@@ -7,6 +7,7 @@
 #include "freertos/task.h"
 
 static spi_device_handle_t s_spi_dev = NULL;
+static bool s_hal_ready = false;
 
 static bool wait_busy_level(int level, uint32_t timeout_ms) {
     int64_t start = esp_timer_get_time();
@@ -254,19 +255,40 @@ bool pn5180_hal_init(void) {
     gpio_set_level(PIN_PN5180_RST, 1);
     vTaskDelay(pdMS_TO_TICKS(20));
 
+    // ---- 硬件诊断：打印关键引脚电平与 SPI 寄存器回读 ----
+    printf("[DIAG] BUSY(GPIO%d)=%d (空闲应为0, 通信中应为1)\n",
+           PIN_PN5180_BUSY, gpio_get_level(PIN_PN5180_BUSY));
+    printf("[DIAG] RST(GPIO%d)=%d (复位释放后应为1)\n",
+           PIN_PN5180_RST, gpio_get_level(PIN_PN5180_RST));
+
     uint32_t irq = 0;
+    bool irq_ok = false;
     int64_t start = esp_timer_get_time();
+    int irq_attempts = 0;
     while ((esp_timer_get_time() - start) < 1500000) {
-        if (pn5180_read_register(REG_IRQ_STATUS, &irq) && (irq & IRQ_IDLE)) break;
+        irq_ok = pn5180_read_register(REG_IRQ_STATUS, &irq);
+        irq_attempts++;
+        if (irq_ok && (irq & IRQ_IDLE)) break;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    printf("[DIAG] IRQ_STATUS 读成功=%d, 尝试=%d次, 值=0x%08lX, IDLE位=%d\n",
+           irq_ok, irq_attempts, (unsigned long)irq, (int)((irq & IRQ_IDLE) != 0));
+    printf("[DIAG] 读寄存器后 BUSY=%d\n", gpio_get_level(PIN_PN5180_BUSY));
 
     uint8_t prod_ver[2] = {0};
-    pn5180_read_eeprom(0x10, prod_ver, 2);
+    bool eeprom_ok = pn5180_read_eeprom(0x10, prod_ver, 2);
+    printf("[DIAG] EEPROM 读成功=%d, 原始字节=%02X %02X\n",
+           eeprom_ok, prod_ver[0], prod_ver[1]);
     printf("[PN5180 HAL] Firmware Version: %u.%u\n", prod_ver[1], prod_ver[0]);
 
     pn5180_write_register(REG_IRQ_CLEAR, 0xFFFFFFFFUL);
     pn5180_load_rf_config(0x00, 0x80);
 
-    return pn5180_rf_field_on();
+    s_hal_ready = pn5180_rf_field_on();
+    printf("[DIAG] 最终 rf_field_on()=%d\n", s_hal_ready);
+    return s_hal_ready;
+}
+
+bool pn5180_hal_is_ready(void) {
+    return s_hal_ready;
 }

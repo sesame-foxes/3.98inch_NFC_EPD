@@ -131,6 +131,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
 .btn-solid{width:28px;height:28px;border-radius:50%;border:0;box-shadow:inset 0 0 0 1px rgba(128,128,128,.35),0 2px 5px rgba(0,0,0,.18);transition:transform .15s}
 .btn-solid:hover{transform:scale(1.1)}
 .btn-solid:active{transform:scale(.92)}
+.btn-quad{border-radius:7px;background:conic-gradient(from 0deg at 50% 50%,#f5cd00 0deg 90deg,#000000 90deg 180deg,#ffffff 180deg 270deg,#c80000 270deg 360deg)}
 .btn-secondary-group{display:flex;gap:8px}
 .btn-secondary{flex:1;display:flex;flex-direction:row;justify-content:center;align-items:center;gap:8px;padding:12px 14px;border-radius:14px;border:0;background:var(--sunk);font-size:12.5px;font-weight:600;color:var(--text-main);transition:background .15s}
 .btn-secondary:hover{background:color-mix(in srgb,var(--text-muted) 18%,transparent)}
@@ -286,6 +287,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
             <button type="button" class="btn-solid" style="background:#1e293b" title="纯黑" onclick="fillCanvasSolid('black')"></button>
             <button type="button" class="btn-solid" style="background:#dc2626" title="纯红" onclick="fillCanvasSolid('red')"></button>
             <button type="button" class="btn-solid" style="background:#eab308" title="纯黄" onclick="fillCanvasSolid('yellow')"></button>
+            <button type="button" class="btn-solid btn-quad" title="四色底图 (左上红/右上黄/左下白/右下黑)" onclick="fillCanvasQuad()"></button>
           </div>
         </div>
       </section>
@@ -313,6 +315,13 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
               <option value="1" selected>竖屏 90° (552×768 顺时针竖放)</option>
               <option value="2">倒置横屏 180° (768×552)</option>
               <option value="3">反向竖屏 270° (552×768 逆时针竖放)</option>
+            </select>
+          </div>
+          <div class="tune-row">
+            <span class="tune-lbl">屏幕型号</span>
+            <select id="s_panel" class="rot-select" onchange="onPanelTypeChange()">
+              <option value="A1" selected>A1 屏（直通 · 画面正常）</option>
+              <option value="A0">A0 屏（隔行映射 · 修正错乱）</option>
             </select>
           </div>
           <div class="tune-row">
@@ -421,6 +430,7 @@ const ATKINSON_OFFSETS = [
 
 // 核心画布与参数状态
 let g_screen_rot = 1; // 0: 横屏0°, 1: 竖屏90° (默认), 2: 倒置横屏180°, 3: 反向竖屏270°
+let g_panel_type = 'A1'; // 屏幕型号: 'A0' 隔行半屏映射, 'A1' 直通 (默认A1保持原行为)
 let g_W = 552;
 let g_H = 768;
 
@@ -489,6 +499,11 @@ function onScreenRotChange() {
   } else {
     renderPreview();
   }
+}
+
+/* ---------------- 屏幕型号切换 ---------------- */
+function onPanelTypeChange() {
+  g_panel_type = document.getElementById('s_panel').value;
 }
 
 /* ---------------- 视口标签切换 ---------------- */
@@ -701,6 +716,36 @@ function fillCanvasSolid(colorName) {
     g_source_img = img;
     g_source_file = { name: `纯色底图_${colorName}.png` };
     document.getElementById('img_info').textContent = `纯色底图 (${colorName.toUpperCase()})`;
+    setFit('cover');
+  };
+  img.src = c.toDataURL('image/png');
+}
+
+/* ---------------- 四色底图：十字均分四象限 ---------------- */
+/* 左上红 / 右上黄 / 左下白 / 右下黑，颜色使用屏幕实际色值，便于量化对齐 */
+function fillCanvasQuad() {
+  const c = document.createElement('canvas');
+  c.width = 64; c.height = 64;
+  const cx = c.getContext('2d');
+  const half = 32;
+  // 左上：红
+  cx.fillStyle = '#c80000';
+  cx.fillRect(0, 0, half, half);
+  // 右上：黄
+  cx.fillStyle = '#f5cd00';
+  cx.fillRect(half, 0, half, half);
+  // 左下：白
+  cx.fillStyle = '#ffffff';
+  cx.fillRect(0, half, half, half);
+  // 右下：黑
+  cx.fillStyle = '#000000';
+  cx.fillRect(half, half, half, half);
+
+  const img = new Image();
+  img.onload = () => {
+    g_source_img = img;
+    g_source_file = { name: '四色底图_十字四象限.png' };
+    document.getElementById('img_info').textContent = '四色底图 (左红/右黄/左白/右黑)';
     setFit('cover');
   };
   img.src = c.toDataURL('image/png');
@@ -1017,6 +1062,26 @@ function packCodes(codes) {
   return packed;
 }
 
+/* ---------------- A0 / A1 屏幕物理行列映射 ----------------
+   与 qpoll_codec.py 的 map_panel_type() 字节级完全一致:
+   A0: 前一半行 -> 偶数行 (正序), 后一半行 -> 奇数行 (倒序)
+   A1: 直通无映射
+   输入/输出均为 105984 字节 (552 行 x 192 字节/行)
+------------------------------------------------------------ */
+function mapPanelType(packedBytes, panelType) {
+  if (panelType === 'A1') return packedBytes;
+  const rows = 552;
+  const stride = 192; // 768 / 4
+  const out = new Uint8Array(packedBytes.length);
+  for (let row = 0; row < rows; row++) {
+    const target = row < rows / 2 ? (2 * row) : (2 * rows - 1 - 2 * row);
+    const src = row * stride;
+    const dst = target * stride;
+    out.set(packedBytes.subarray(src, src + stride), dst);
+  }
+  return out;
+}
+
 /* ---------------- 官方标准 LZO1X 压缩引擎 (100% 字节级对齐) ---------------- */
 class LzoWriter {
   constructor(capacity) {
@@ -1233,7 +1298,7 @@ function startUploadAndRefresh() {
   progFill.style.background = 'var(--primary)';
   progFill.style.width = '5%';
   progPercent.textContent = '5%';
-  progStatus.textContent = '本地图像引擎处理中 (四向物理映射 + LZO1X压缩)...';
+  progStatus.textContent = `本地图像引擎处理中 (${g_panel_type} 屏物理映射 + LZO1X压缩)...`;
   g_is_refreshing = true;
 
   setTimeout(() => {
@@ -1244,8 +1309,11 @@ function startUploadAndRefresh() {
       // 2. 本地打包 105,984 字节 2bpp 硬件扫描数据
       const packedBytes = packCodes(finalCodes);
 
+      // 2.5 按屏幕型号做物理行列映射 (A0 隔行半屏 / A1 直通)
+      const mappedBytes = mapPanelType(packedBytes, g_panel_type);
+
       // 3. 本地执行 LZO1X 压缩与 D3 APDU 分包生成
-      const d3Packets = buildD3Packets(packedBytes);
+      const d3Packets = buildD3Packets(mappedBytes);
       const combinedPayload = combineD3Packets(d3Packets);
 
       progFill.style.width = '15%';

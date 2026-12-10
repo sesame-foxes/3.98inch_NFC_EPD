@@ -1,0 +1,50 @@
+name: Build ESP32-C3 NFC EPD Firmware
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v6.1
+    defaults:
+      run:
+        shell: bash
+    env:
+      IDF_PATH: /opt/esp/idf
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select ESP32-C3 target
+        working-directory: firmware
+        run: |
+          source $IDF_PATH/export.sh
+          idf.py set-target esp32c3
+
+      - name: Build firmware
+        working-directory: firmware
+        run: |
+          source $IDF_PATH/export.sh
+          idf.py build
+
+      - name: Collect binaries
+        run: |
+          mkdir -p artifacts
+          cp firmware/build/bootloader/bootloader.bin artifacts/
+          cp firmware/build/partition_table/partition-table.bin artifacts/
+          cp firmware/build/pn5180_epd_driver.bin artifacts/
+          cp releases/flash_firmware.py releases/flash_firmware.bat artifacts/ || true
+          ls -lh artifacts/
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32c3-epd-nfc-firmware
+          path: artifacts/
+          retention-days: 90

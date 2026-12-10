@@ -11,8 +11,11 @@ extern "C" {
 
 // D3 pacing: qpoll-lite sends packets back-to-back, gated by the panel's ISO-DEP
 // response. Keep a small carrier-recharge gap for PN5180 field-powered panels.
-#define EPD_D3_SUBPACKET_GAP_MS 8
-#define EPD_D3_BLOCK_GAP_MS     20
+#define EPD_D3_SUBPACKET_GAP_MS 25
+#define EPD_D3_BLOCK_GAP_MS     60
+// 每传输 N 个分包插入一次纯载波回血，避免无源屏储能电容耗尽
+#define EPD_RECHARGE_EVERY_N    32
+#define EPD_RECHARGE_MS         500
 
 // D4 escort: pure-carrier hold after the refresh command.
 #define EPD_ESCORT_HOLD_SECONDS          22
