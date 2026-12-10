@@ -320,8 +320,8 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
           <div class="tune-row">
             <span class="tune-lbl">屏幕型号</span>
             <select id="s_panel" class="rot-select" onchange="onPanelTypeChange()">
-              <option value="A0" selected>A0 屏（隔行映射 · 实测正确）</option>
-              <option value="A1">A1 屏（直通 · 实测压成半幅）</option>
+              <option value="A1" selected>A1 屏（直通 · 本机实测正常）</option>
+              <option value="A0">A0 屏（隔行映射 · 另一批面板，本机不适用）</option>
             </select>
           </div>
           <div class="tune-row">
@@ -430,10 +430,12 @@ const ATKINSON_OFFSETS = [
 
 // 核心画布与参数状态
 let g_screen_rot = 1; // 0: 横屏0°, 1: 竖屏90° (默认), 2: 倒置横屏180°, 3: 反向竖屏270°
-let g_panel_type = 'A0'; // 屏幕型号: 'A0' 隔行半屏映射（本批屏实测正确）, 'A1' 直通
-                         // 【2026-12-11 07:0x 实测定论】这块 3.98" 552x768 四色屏刷 A1 会被
-                         // 压成半幅并重复（两场扫描：偶场 276 行 + 奇场 276 行，直通时上下两半
-                         // 各被压进一场）。A0 才是正确档位，已改为默认。
+let g_panel_type = 'A1'; // 屏幕型号: 'A1' 直通（本机唯一正确档位）, 'A0' 隔行映射（另一批面板）
+                         // 【2026-12-11 07:5x 更正】07:0x 那条"A1 会压成半幅、A0 才正确"的判断是错的：
+                         // 当时刷的是方块图，方块对翻转/交错重排免疫，看不出问题。用户多次实测
+                         // 本机选 A1 一直正常；选 A0 才出现镜像/左右对调/左右两幅。
+                         // tools/verify_mapping.py 复核：A1 直通 100%（恒等），A0 参考公式 50%。
+                         // 默认已改回 A1，A0 仅保留给另一批排布的面板。
 let g_W = 552;
 let g_H = 768;
 
@@ -1041,10 +1043,11 @@ function mapCanvasToPhysicalCodes(canvasCodes, srot, W, H) {
         cx = X;
         cy = Y;
       }
-      // 【2026-12-11 07:3x 撤销画布镜像】上一轮在这里加了 (W-1-cx) 的水平镜像，
-      // 那是【错的位置】：镜像必须在"两场重排之后"才等价，加在画布上只是把内容
-      // 又翻了一次，g 置换关系没变，实测仍是"镜像 + 左右对调"。
-      // 真正的修正放在 mapPanelType('A0') 的公式里（见该函数注释 + tools/verify_mapping.py）。
+      // 【2026-12-11 07:5x 这里保持原样，不要加任何镜像】
+      // srot=1 的 cx=551-X 已经把画布列反转一次，packCodes 又把 final 的列反转一次，
+      // 两次抵消 -> 块 n 里装的正是画布第 n 列，物理列与画布列一一对应。
+      // A1 直通因此就是正位（tools/verify_mapping.py 复核 100%）。
+      // 之前在这里加过 (W-1-cx) 的"修正"，那是错的位置，只会把已经正确的画面翻坏。
       finalCodes[Y * 552 + X] = canvasCodes[cy * W + cx];
     }
   }
@@ -1073,38 +1076,36 @@ function packCodes(codes) {
    输入/输出均为 105984 字节 = 552 个"列块" x 192 字节/块
    （每块是一个物理列的垂直数据：768 行 / 4 行一字节）
 
-   【2026-12-11 07:3x 公式修正 —— 关键】
-   现象：A0 档画面完整，但字形"镜像且左右对调"（用户用文字图测得）。
-   旧公式 out[2k]=in[k] / out[1103-2row]=in[row] 与 packCodes（块 n <- 第 551-n 列）
-   叠加后，物理列的实际来源是：
-       偶场 0,2,...,550  <- 数据列 551,550,...,276   （右半倒序）
-       奇场 1,3,...,551  <- 数据列 0,1,...,275       （左半正序）
-   即"两半互换 + 各自保留顺序" —— 正是现场看到的形态。
+   【2026-12-11 07:5x 结论 —— 本机必须用 A1，A0 不适用于这块屏】
 
-   正确关系：物理列 p 必须显示数据列 p。据此反解出：
-       物理偶位 2k        <- 输入块 (551-2k)
-       物理奇位 (551-2k)  <- 输入块 2k
-   验证：tools/verify_mapping.py 用 (x&1,y&1) 编码逐像素反查，
-       旧公式一致率 50%（两半互换的特征），新公式 100%（四种 srot 全过）。
+   依据：用户反复实测，本机这块屏【选 A1 直通画面一直正确】。A1 分支因此
+   保持原样 return packedBytes，任何重排都会把已经正确的画面改坏。
 
-   注意两个"看着像但不对"的改法，都已试错：
-     1) 在 mapCanvasToPhysicalCodes 里镜像源坐标 —— 只翻内容，置换关系不变；
-     2) 反转 out 的块序 out[c] = in[551-c] —— 551 与 c 奇偶相反，会把偶场内容
-        塞进奇场，变成半幅错位。
-   A1（直通）保持原样：本批屏走 A0，A1 直通实测"压成半幅"（一致率 0%）。
+   为什么 A1 直通就是对的（而不是"少了一步重排"）：
+     mapCanvasToPhysicalCodes 用 g_screen_rot=1（竖屏 90°）把画布翻成
+     final[X][Y] = canvas[551-X][767-Y]；packCodes 再按块 n <- final 第 551-n 列
+     取证。两步叠加后，块 n 里装的正是 canvas 第 n 列的数据 —— 物理列与画布列
+     一一对应，直通即正位。所以这块屏不需要 A0 那种"两场隔行"重排。
+
+   A0 分支（下面保留参考实现的原始公式）只对"前一半行->偶数行、后一半行->奇数行"
+   的另一批面板成立。本机实测该档任何公式都会出现镜像/左右对调/左右两幅，
+   属于面板排布不匹配，不是公式能修好的。UI 默认值和文案已相应更正。
+
+   历史教训（避免再重复）：
+     - 07:1x 因为刷方块图（对水平翻转、交错重排免疫），误判"A0 正确"，
+       把 UI 默认从 A1 改成 A0 —— 之后所有镜像问题都是这一改带来的。
+     - 之后又在 A0 公式上连改两轮（画布镜像、全反转），都是错上加错。
+     - 验证屏幕映射必须用带文字或箭头的【不对称】图案。
 ------------------------------------------------------------ */
 function mapPanelType(packedBytes, panelType) {
   if (panelType === 'A1') return packedBytes;
-  const blocks = 552;
+  // A0：参考实现原始公式（另一批面板用），本机不适用
+  const rows = 552;
   const stride = 192; // 768 / 4
   const out = new Uint8Array(packedBytes.length);
-  for (let k = 0; k < blocks / 2; k++) {
-    // 物理偶位 2k：数据来自输入块 (551-2k)
-    out.set(packedBytes.subarray((blocks - 1 - 2 * k) * stride,
-                                 (blocks - 2 * k) * stride), (2 * k) * stride);
-    // 物理奇位 (551-2k)：数据来自输入块 2k
-    out.set(packedBytes.subarray((2 * k) * stride,
-                                 (2 * k + 1) * stride), (blocks - 1 - 2 * k) * stride);
+  for (let row = 0; row < rows; row++) {
+    const target = row < rows / 2 ? (2 * row) : (2 * rows - 1 - 2 * row);
+    out.set(packedBytes.subarray(row * stride, (row + 1) * stride), target * stride);
   }
   return out;
 }
