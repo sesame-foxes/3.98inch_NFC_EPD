@@ -284,16 +284,28 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                 // b3=1 表示应答。0xF2 是请求 —— 旧代码回 0xF2 等于反手向屏幕要时间。
                 uint8_t wtx_resp[2] = { 0xFA, wtxm };
 
-                uint32_t win = timeout_ms;
-                if (win < 4000u) win = 4000u;
-                if (win > 20000u) win = 20000u;
+                // 【2026-12-11 05:4x 关键修正：短窗口 + R(NAK) 敲门】
+                // 对照 huawei-epd-pn532 的 iso_dep.py：
+                //   timeout_ms = min(fwt_ms * multiplier, FWT_MAX) + reader_delta  (~313ms)
+                //   except LinkTimeout -> retry += 1 -> outgoing = R(NAK)  （最多 2 次）
+                // 它的 WTX 之后【只等 313ms】，超时不是"继续干等"，而是主动发 R(NAK)
+                // 让屏幕把结果重发一次。所谓 60 秒只是整个 exchange 的总预算，不是单次窗口。
+                // 我们此前把总预算（10s）当成单次窗口，等于"站在门外干等"，从不敲门 ——
+                // 这才是窗口从 1.5s 加到 10s 全无效果的真正原因。
+                const uint32_t wtx_win_ms = 500u;     // FWT(309ms) + 余量
+                const int max_rnak = 4;               // R(NAK) 敲门次数
+                int rnak_tries = 0;
+
+                uint8_t r_frame[1] = { (uint8_t)(0xB2 | (s_block_number & 0x01)) };
+                const uint8_t *next_tx = wtx_resp;
+                int next_tx_len = 2;
 
                 printf("[ISODEP] S(WTX) #%d: panel asked WTXM=%d -> replying 0xFA, window=%lums\n",
-                       wtx_count, wtxm, (unsigned long)win);
+                       wtx_count, wtxm, (unsigned long)wtx_win_ms);
 
                 for (;;) {
                     uint8_t after[264];
-                    int after_len = pn5180_transceive_rf(wtx_resp, 2, after, sizeof(after), win);
+                    int after_len = pn5180_transceive_rf(next_tx, next_tx_len, after, sizeof(after), wtx_win_ms);
 
                     if (after_len >= 1 && (after[0] & 0xF7) == 0xF2) {
                         // 屏幕再次申请延时：完全合规，继续给时间。
@@ -302,6 +314,9 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                         wtxm = (after_len >= 2) ? (uint8_t)(after[1] & 0x3F) : 1;
                         wtx_resp[1] = wtxm;
                         printf("[ISODEP]   S(WTX) #%d again: WTXM=%d -> reply 0xFA\n", wtx_count, wtxm);
+                        next_tx = wtx_resp;
+                        next_tx_len = 2;
+                        rnak_tries = 0;
                         continue;
                     }
 
@@ -318,11 +333,21 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                     if (after_len > 0) {
                         printf("[ISODEP]   short frame after S(WTX) #%d: len=%d first=0x%02X (not an I-block)\n",
                                wtx_count, after_len, after[0]);
-                    } else {
-                        printf("[ISODEP]   silent after S(WTX) #%d: waited %lums with carrier on, 0 frame\n",
-                               wtx_count, (unsigned long)win);
                     }
-                    // 屏幕在 WTX 之后没给任何东西：不能再发新的 I-block（也不能重发 D4），
+
+                    // 没有可解析的答复：发 R(NAK) 主动要它重发，而不是把窗口拉长干等。
+                    if (rnak_tries < max_rnak) {
+                        rnak_tries++;
+                        printf("[ISODEP]   no frame in %lums -> R(NAK) probe %d/%d PCB=0x%02X\n",
+                               (unsigned long)wtx_win_ms, rnak_tries, max_rnak, r_frame[0]);
+                        next_tx = r_frame;
+                        next_tx_len = 1;
+                        continue;
+                    }
+
+                    printf("[ISODEP]   silent after S(WTX) #%d: %d x %lums + %d x R(NAK), 0 final frame\n",
+                           wtx_count, rnak_tries + 1, (unsigned long)wtx_win_ms, max_rnak);
+                    // 屏幕在 WTX 之后始终没给东西：不能再发新的 I-block（也不能重发 D4），
                     // 只能如实上报"这条命令没有拿到最终响应"，由上层决定策略。
                     s_block_number = base_block;
                     return ISODEP_RC_NO_RESPONSE;

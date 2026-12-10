@@ -136,6 +136,22 @@ extern "C" {
 #define EPD_D4_UNKNOWN_CARRIER_MS        3000
 #define EPD_D4_UNKNOWN_OBSERVE_SECONDS   60
 
+// 【2026-12-11 05:4x 架构修正】刷新确认改成"静默 → 重激活 → 查 DE"三段式。
+//
+// 依据：对照 huawei-epd-pn532 的 epd_writer.py，它在 D4 的 exchange 内部就直接等到
+// 9000（refresh_timeout_s=60 是整个 exchange 的总预算），【从不】事后轮询一个可能已死的会话。
+//
+// 现场形态（monitor_test12.txt）：D4 前 DE 三次都答 01，D4 后 irq=0x00004006（RX 位完全
+// 不置，屏幕连波形都没发），连续 300 秒零应答，而 AGC 稳定在 193~197（没有抽电）。
+// 这不是"掉电复位"——复位后它会重新上电、回到 IDLE、可以重新寻卡（历史日志里 Recover
+// 多次成功即证明）。最合理的解释是屏幕 D4 后【退出/重启了 ISO-DEP 会话】，
+// 而我们一直对着一个已失效的会话连发 APDU，必然全空。
+//
+// 因此：先给足纯载波让它自主刷完，再周期性"关场重开 + 重新 RATS"回到会话里查 DE。
+#define EPD_REFRESH_QUIET_SECONDS        60   // 首轮纯载波静默：完全不打扰，最可能刷完
+#define EPD_REFRESH_QUIET_STEP_SECONDS   45   // 后续每轮静默
+#define EPD_REFRESH_VERIFY_ROUNDS        4    // 最多重激活查证轮数（约 60+45*3 ≈ 195s）
+
 typedef struct {
     uint8_t block;
     uint8_t subpacket;
