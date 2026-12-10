@@ -159,6 +159,9 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
 
 int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uint16_t resp_max_len,
                          uint32_t timeout_ms, bool return_on_wtx) {
+    // 【2026-12-11 04:2x】return_on_wtx 已失去意义：WTX 之后必须继续收发、抓取屏幕的
+    // 最终响应（见下方 WTX 分支），不可能"收到 WTX 就放手"。保留参数仅为不改上层签名。
+    (void)return_on_wtx;
     s_saw_wtx = false;  // 每次调用重新统计
     size_t offset = 0;
     while (offset < apdu_len || apdu_len == 0) {
@@ -278,21 +281,34 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                 uint8_t wtx_resp[2] = { 0xFA, wtxm };
                 printf("[ISODEP] S(WTX) #%d: panel asked WTXM=%d -> replying 0xFA/WTXM\n",
                        wtx_count, wtxm);
-                // 按 FWT×WTXM 放大本次等待窗口（FWT 实测 309ms，取 300ms 近似），上限 8s。
-                uint32_t ext = (uint32_t)wtxm * 300u;
-                rx_timeout_ms = (ext > 8000u) ? 8000u : ext;
-                if (rx_timeout_ms < timeout_ms) rx_timeout_ms = timeout_ms;
-                tx_frame[0] = wtx_resp[0];
-                tx_frame[1] = wtx_resp[1];
-                tx_len = 2;
-                if (return_on_wtx) {
-                    // 长耗时命令（D4）：屏幕已收下命令进入高压刷新，后续它会停止应答。
-                    // 应答完 WTX 就立刻返回，把"到底刷没刷"交给 DE 轮询判定。
-                    uint8_t scratch[16];
-                    pn5180_transceive_rf(tx_frame, tx_len, scratch, sizeof(scratch), 300);
-                    return ISODEP_RC_WTX_ACCEPTED;
+                // 【2026-12-11 04:2x】等待窗口给足：WTXM=1 时旧代码只等 300ms，
+                // 屏幕真要执行几秒的话必然等不到。窗口下限 1500ms、上限 8000ms。
+                uint32_t win = (uint32_t)wtxm * 300u;
+                if (win < 1500u) win = 1500u;
+                if (win > 8000u) win = 8000u;
+                rx_timeout_ms = win;
+
+                // 【2026-12-11 04:2x 关键】旧代码把 WTX 应答之后的接收丢进 scratch【直接忽略】。
+                // 但 WTX 应答本身也是一次完整收发：屏幕紧接着发的那一帧，
+                // 极可能就是 D4 这条 I-block 的最终响应（PCB+90 00，或 69xx 错误）。
+                // 把它扔掉 = 把"D4 到底成没成"的唯一直接证据扔掉，只能靠 DE 反推（而 DE 一路静默）。
+                // 现在：收到 >=2 字节就当作 D4 的答复返回，交给上层判 9000 / 69xx。
+                uint8_t after[64];
+                int after_len = pn5180_transceive_rf(wtx_resp, 2, after, sizeof(after), win);
+                printf("[ISODEP]   WTX ack sent, follow-up rx_len=%d", after_len);
+                for (int k = 0; k < after_len && k < 8; k++) printf(" %02X", after[k]);
+                printf("\n");
+                if (after_len >= 2) {
+                    int n = (after_len > (int)resp_max_len) ? (int)resp_max_len : after_len;
+                    memcpy(resp, after, (size_t)n);
+                    return n;
                 }
-                continue;
+                // 屏幕在 WTX 之后没给任何东西：不能再发新的 I-block（也不能重发 D4），
+                // 只能如实上报"这条命令没有拿到最终响应"，由上层决定策略。
+                s_block_number = base_block;
+                printf("[ISODEP]   no final response after S(WTX) x%d -> report NO_RESPONSE (no resend)\n",
+                       wtx_count);
+                return ISODEP_RC_NO_RESPONSE;
             }
 
             // R(ACK)/R(NAK) 响应，标准 ISO-DEP 的块号翻转只由屏幕的 R 帧驱动。

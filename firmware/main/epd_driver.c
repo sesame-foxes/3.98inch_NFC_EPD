@@ -168,20 +168,20 @@ bool epd_transfer_packets(const epd_packet_t *packets, int count) {
     return true;
 }
 
-// 【2026-12-11 03:4x 重写：D4 只发一次，判据交给 DE】
-// 上一版把 D4 当普通命令反复重发，实测（monitor_test5.txt）三档 power 全部同一形态失败：
-//   D4 发出 -> 屏幕回 S(WTX)（= 收下了，正在预充）-> 我们回 WTX 应答
-//   -> 紧接着一帧 RX 被判无效丢弃（rx_status 低位=0，高位含 CRC 错误位）
-//   -> 之后 16 秒全静默 -> 我们又重发 D4 -> 彻底无应答（连 RX 位都不置）
-// 关键错误在于**重发**：ISO14443-4 里 S(WTX) 之后屏幕正在跑这个命令，
-// 此时再灌一条新的 D4 属于协议违规，屏幕会把它当新命令或直接丢链路；
-// 正确做法是回完 WTX 就闭嘴，用 DE 去问"刷完了吗"。
-// 参考实现 epd_writer.py 也是这个结构：D4 只 exchange 一次（预算 60s），
-// 之后全部靠 READ_STATUS(F0 DE) 轮询到 busy->idle。
+// 【2026-12-11 04:2x 再次修正：上一版"收到 WTX 就去发 DE"是错的】
+// monitor_test7.txt：WTX 应答改成 0xFA 后屏幕当场受理（无 CRC 错帧、无 16s 静默），
+// 我们随即转去轮询 DE —— DE 从第 1 次就零应答（rx_len=0, irq=0x4006 RX 未置），
+// AGC 全程 194~197（卡在场上），静默 31s 判死，而【屏幕画面完全没变】。
+// 协议上的错：D4 是一条 I-block，PICC 回 S(WTX) 只表示"收到、正在执行、请延长窗口"，
+// 该 I-block 的事务还没结束；此时 PCD 再发 DE（又一条 I-block）就是违规，
+// 屏幕判协议错后中止 D4 → 既不刷新，也不答 DE。
+// 正确做法：WTX 应答之后继续在同一处接收，抓 D4 的最终响应（PCB+SW）。
+// 这就是下面传 timeout 给 isodep_transceive_ex 的意义：D4 只发一次，
+// WTX 之后的收发由传输层完成；拿到 9000 才算真的启动，拿不到就如实报失败。
 //
 // 返回值（语义必须区分，否则上层无法判断"该等还是该报错"）：
 //   1 = 屏幕回了 9000，刷新已确认启动
-//   2 = 屏幕回了 S(WTX) 或 6986/68C6：命令已被收下、正在预充/忙，结果待 DE 确认
+//   2 = 屏幕回了 6986/68C6：命令已被受理、屏幕忙，结果待 DE 确认
 //   0 = 真失败（无应答 / 明确拒绝）
 int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
     // D4 Format: F0 D4 <0x80 | (power_ms/100)> <official_check ? 0x00 : 0x80> 00
@@ -196,14 +196,30 @@ int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
            power_ms, official_check ? "Official Check (0x00)" : "Fast Mode (0x80)");
 
     uint8_t resp[32];
-    // return_on_wtx=true：屏幕一申请延时，我们就回 WTX 应答并立刻返回，
-    // 不再空耗十几秒等一个它可能根本不会给的 9000。
+    // 【2026-12-11 04:2x 关键重构】D4 必须"等它自己的最终响应"，不能收到 S(WTX) 就跑去发 DE。
+    //
+    // monitor_test7.txt 的证据链：WTX 应答改成 0xFA 后，屏幕当场受理（无 CRC 错帧、无 16s 静默），
+    // 我们随即按"受理即放手"转去轮询 DE —— 结果 DE 从第 1 次就是零应答
+    // （rx_len=0 / irq=0x4006 RX 未置），AGC 全程稳定 194~197（卡在场上、供电正常），
+    // 最终静默 31s 判死，而屏幕画面完全没变。
+    //
+    // 原因是协议层面的：D4 是一条 I-block，PICC 回 S(WTX) 只表示"命令收下了、正在执行、
+    // 请把等待窗口延长"，此时该 I-block 的事务【尚未结束】。PCD 必须在延长后的窗口内
+    // 继续等这条 I-block 的最终响应（9000 或错误状态字），期间不能再发新的 I-block。
+    // 我们却在 WTX 之后就发 DE（也是一条 I-block）→ 屏幕判协议错 → 中止 D4 → 不刷新。
+    // 这同时解释了"DE 零应答"：它不是不理 DE，而是链路已经在 D4 那里被判错中止了。
+    //
+    // 参考实现（epd_writer.py）正是对 D4 做单次 exchange、预算 60s（powerMs+5000 起步），
+    // 只在 D4 真正返回之后才进入 READ_STATUS(F0 DE) 轮询。
+    //
+    // 所以这里：D4 只发一次，WTX 之后由传输层继续抓屏幕的最终响应（见 isodep_transceive_ex
+    // 的 WTX 分支），拿到 PCB+SW 就交回来；拿不到才报 0。return_on_wtx 参数已无意义。
     uint32_t timeout = (uint32_t)power_ms + EPD_D4_TIMEOUT_EXTRA_MS;
-    int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, true);
+    int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, false);
 
     if (len == ISODEP_RC_WTX_ACCEPTED) {
-        printf("[EPD Driver] D4 accepted via S(WTX): panel asked for more time, entering refresh. "
-               "Outcome now decided by DE polling, NOT by resending D4.\n");
+        // 不应再出现（return_on_wtx=false）。留作兜底：仍按"受理"处理，交给 DE。
+        printf("[EPD Driver] D4 left via S(WTX) early (unexpected path).\n");
         return 2;
     }
 
@@ -283,7 +299,15 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
         }
 
         uint8_t st = 0xFF;
-        if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
+        // 【2026-12-11 04:2x 修时间账】旧代码 elapsed 固定 +300ms，但一次查询在无应答时
+        // 会阻塞满 EPD_DE_POLL_TO_MS(1000ms)，于是日志出现
+        //   t=6900ms/90s  同时  silent 31200ms
+        // —— 标称 6.9 秒、真实 31 秒，"90 秒上限"实际会跑成约 6.5 分钟。
+        // 现在按时钟累加：查询前记起点，走一圈后 elapsed 增加真实耗时。
+        uint32_t t0 = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        bool answered = epd_query_de_to(&st, EPD_DE_POLL_TO_MS);
+        uint32_t spent = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - t0;
+        if (answered) {
             silent_ms = 0;
             if (st == 0x01) {
                 s_refresh_busy_seen = true;
@@ -302,7 +326,7 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
             }
         } else {
             idle_streak = 0;
-            silent_ms += EPD_ESCORT_POLL_MS + EPD_DE_POLL_TO_MS;
+            silent_ms += spent + EPD_ESCORT_POLL_MS;
             printf("\r[EPD Driver] DE: no answer (silent %4lums/%dms) t=%4lums/%ds AGC=%d...   ",
                    (unsigned long)silent_ms, EPD_DE_SILENCE_MAX_MS,
                    (unsigned long)elapsed, hold_seconds, agc);
@@ -314,7 +338,7 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
         }
         fflush(stdout);
         vTaskDelay(pdMS_TO_TICKS(EPD_ESCORT_POLL_MS));
-        elapsed += EPD_ESCORT_POLL_MS;
+        elapsed += spent + EPD_ESCORT_POLL_MS;
     }
 
     // 等满 90 秒仍未形成"忙→空闲"：如实上报，不伪报成功。
