@@ -98,18 +98,40 @@ bool isodep_rats(uint8_t *ats, int *ats_len) {
     int len = pn5180_transceive_rf(rats_cmd, sizeof(rats_cmd), buf, sizeof(buf), 200);
     if (len <= 0) return false;
 
-    // ATS 诊断：TL, T0(FSCI 在高 4 位)... 不同批次屏 FSC 可能不同，
-    // FSC 小于我们单帧长度时会出现"能寻卡、能认证、传几个包就丢应答"，必须先看清。
+    // ATS 诊断：TL, T0, [TA], [TB], [TC], historical bytes
+    // 【2026-12-11 对照 huawei-epd-pn532 修正位序】
+    // ISO14443-4 的 T0 布局是：0x80=Y(1)、0x40=TC 存在、0x20=TB 存在、0x10=TA 存在、
+    // 低 4 位 = FSCI。此前按"(T0>>4)&0x0F"读的是 TA/TB/TC 存在位，FSCI 一直读错
+    // （实测 A1/A0 两块屏 T0=0x78 → 真值 FSCI=8/FSC=4096，被误读成 7/2048）。
+    // TB 给出 FWI/SFGI：FWT = 4096/13560 × 2^FWI，屏幕延时应答（S(WTX)）按 FWT×WTXM 计。
     if (len >= 2) {
-        // ISO 14443-4: FSC = 16 * 2^FSCI（FSCI 合法值 0..8，对应 16B..4096B）。
-        // 注意别和 PCD 侧的 FSDI 混淆：本端 RATS 声明 FSDI=8 → FSD=256B，是接收上限；
-        // PICC 的 FSCI 是它的接收上限，只要 >= 我们的单帧 254B 就不会因超长被丢。
-        int fsci = (buf[1] >> 4) & 0x0F;
+        uint8_t t0 = buf[1];
+        int fsci = t0 & 0x0F;
         int fsc = (fsci <= 8) ? (16 << fsci) : 0;
-        printf("[ISODEP] ATS len=%d FSCI=%d (FSC=%dB, 本端 FSD=256B, 单帧=%dB) :",
-               len, fsci, fsc, MAX_TX_INF + 1);
+        int pos = 2;
+        bool has_ta = (t0 & 0x10), has_tb = (t0 & 0x20), has_tc = (t0 & 0x40);
+        int fwt_ms = 0, cid_ok = 0;
+        if (has_ta && pos < len) pos++;
+        if (has_tb && pos < len) {
+            int fwi = (buf[pos] >> 4) & 0x0F;
+            if (fwi <= 14) fwt_ms = (int)(4096.0 / 13560.0 * (1 << fwi));
+            pos++;
+        }
+        if (has_tc && pos < len) {
+            cid_ok = (buf[pos] & 0x02) ? 1 : 0;
+            pos++;
+        }
+        printf("[ISODEP] ATS len=%d FSCI=%d (FSC=%dB, 本端 FSD=256B, 单帧=%dB) FWT=%dms CID=%d TA/TB/TC=%d%d%d :",
+               len, fsci, fsc, MAX_TX_INF + 1, fwt_ms, cid_ok,
+               has_ta ? 1 : 0, has_tb ? 1 : 0, has_tc ? 1 : 0);
         for (int i = 0; i < len && i < 16; i++) printf(" %02X", buf[i]);
         printf("\n");
+        // FSCI 太小会把我们 253 字节的单帧判为超长（PICC 侧 FSC 是它的接收上限）。
+        // 实测两块屏都是 4096，这里只做保险告警，不改帧长策略。
+        if (fsc > 0 && (MAX_TX_INF + 3) > fsc) {
+            printf("[ISODEP] WARN: frame %dB exceeds PICC FSC=%dB, PICC may silently drop it!\n",
+                   MAX_TX_INF + 3, fsc);
+        }
     }
 
     if (ats && ats_len) {

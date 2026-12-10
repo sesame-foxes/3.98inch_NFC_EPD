@@ -227,6 +227,36 @@ static bool nfc_session_recover(epd_panel_info_t *info, int idx)
     return nfc_session_open(info);
 }
 
+/* ----------------- 续传断点回退：必须落在块首 -----------------
+ * 【2026-12-11 对照 huawei-epd-pn532】官方实现对 D3 是"一次会话从头传到底"，
+ * 任何失步就整任务失败，从不中途续传——因为 PICC 侧的解压/块汇编器状态
+ * 在会话重建（RATS）后已经清零。本工程为了绕过"单次会话只撑 12~16 包"的储能上限
+ * 必须续传，那么续传点只能落在【块首 sub=0】：落在块中间的 sub=k 会让屏幕从块首开始
+ * 等数据，收到标着 sub=k 的分包只会报 6995（序列错）或把一块写残。
+ * 返回 true 表示发生了回退。
+ */
+static bool resume_rewind_to_block_start(int *pkt_index, int *ram_off)
+{
+    if (*ram_off + 7 > s_total_wire_bytes) return false;
+    uint8_t want_block = s_epd_ram_buf[*ram_off + 5];
+    uint8_t want_sub   = s_epd_ram_buf[*ram_off + 6];
+    if (want_sub == 0) return false;   // 已经在块首，无需回退
+
+    int off = 0, idx = 0;
+    while (idx < s_packet_count && off + 7 <= s_total_wire_bytes) {
+        if (s_epd_ram_buf[off + 5] == want_block && s_epd_ram_buf[off + 6] == 0) {
+            printf("[NFC Resume] 续传点 blk=%u sub=%u 不在块首，回退到第 %d/%d 分包（blk=%u sub=0）\n",
+                   want_block, want_sub, idx + 1, s_packet_count, want_block);
+            *pkt_index = idx;
+            *ram_off = off;
+            return true;
+        }
+        off += 5 + s_epd_ram_buf[off + 4];
+        idx++;
+    }
+    return false;
+}
+
 /* ----------------- NFC 物理电泳单次刷屏后台任务 (纯 RAM 内存零拷贝直传) -----------------
  * 任务优先级用 22（不是 5）：
  * ESP32-C3 是单核，WiFi 协议栈任务 prio=23，HTTP/DNS 任务 prio=5。
@@ -430,8 +460,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 // 【断点续传】不再 pkt_index/ram_off 归零。
                 // 实测单次会话续航上限只有 16~30 包（56 包总量），整幅重传在数学上
                 // 就不可能成功——这正是"频繁通信失步"的真正含义：必败，而非随机失败。
-                printf("[NFC Recover] 免断场复场，会话原地重建，从第 %d/%d 分包续传\n",
-                       pkt_index + 1, s_packet_count);
+                printf("[NFC Recover] 免断场复场，会话原地重建\n");
+                resume_rewind_to_block_start(&pkt_index, &ram_off);
+                printf("[NFC Recover] 从第 %d/%d 分包续传\n", pkt_index + 1, s_packet_count);
                 continue;
             }
             if (card_idle) {
@@ -449,7 +480,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 fatal = true;
                 break;
             }
-            printf("[NFC Recover] 会话已重建，从第 %d/%d 分包断点续传（不再整幅重来）\n",
+            printf("[NFC Recover] 会话已重建\n");
+            resume_rewind_to_block_start(&pkt_index, &ram_off);
+            printf("[NFC Recover] 从第 %d/%d 分包断点续传（不再整幅重来）\n",
                    pkt_index + 1, s_packet_count);
             continue;
         }

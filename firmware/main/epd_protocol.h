@@ -51,6 +51,12 @@ extern "C" {
 // 否则刷新会中途掉电、画面不动。
 #define EPD_D4_POWER_MS 6000
 
+// D4 等待 9000 的额外预算（权威实现取 powerMs + 5000）。
+// 【2026-12-11 对照 huawei-epd-pn532 修正】屏幕回 S(WTX) 只代表"命令已收下、正在预充"，
+// 绝不能当成功——那正是"网页报完成、屏幕没动"的来源。这里放宽到 +10000ms，
+// 让真机上预充偏慢的屏也有机会回 9000，而不是被过早判超时后走兜底假成功。
+#define EPD_D4_TIMEOUT_EXTRA_MS 10000
+
 // D4 之后的刷新等待时长与方式。
 //
 // 【2026-12-11 03:1x 对齐权威实现，推翻"纯载波静默护航"】
@@ -79,6 +85,18 @@ typedef struct {
     uint8_t a0_geom[7];
     uint8_t a1_scan[7];
     bool top_down;
+    // D1 里另外三个字段。字段布局来自 huawei-epd-pn532 的 parse_device_info()：
+    //   A0[3:5]=height(BE)  A0[5:7]=width(BE)  B1=colors  B2=firmware  C0[3]=压缩开关
+    // 【重要】这批 3.98" 屏自报的是 552×1536 / 2 色（官方式修正：按 552×768 / 4 色处理），
+    // A1 与 A0 两块屏实测 48 字节 TLV 完全一致。所以这些字段【只能打印，不能拿来做分支】，
+    // 尤其不能用来区分 A0/A1——身份层根本区分不出来（连 UID 都是同一个 FE F0 72 1E）。
+    uint16_t d1_width;
+    uint16_t d1_height;
+    uint8_t  d1_colors;
+    uint8_t  d1_firmware;
+    bool     d1_compression;
+    // 自报几何是否为"552×1536 + 2 色"这一官方等价形式（105984 字节总量相同）。
+    bool     geom_alias_1536;
 } epd_panel_info_t;
 
 // Optional progress callback during electrophoretic refresh escort

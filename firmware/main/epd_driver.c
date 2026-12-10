@@ -47,15 +47,39 @@ bool epd_read_identity(epd_panel_info_t *info) {
         } else if (tag == 0xA1 && tag_len <= 7) {
             memcpy(info->a1_scan, &resp[offset], tag_len);
             info->top_down = (resp[offset] == 1);
+        } else if (tag == 0xB1 && tag_len >= 1) {
+            info->d1_colors = resp[offset];
+        } else if (tag == 0xB2 && tag_len >= 1) {
+            info->d1_firmware = resp[offset];
+        } else if (tag == 0xC0 && tag_len >= 4) {
+            info->d1_compression = (resp[offset + 3] != 0);
         } else if (tag == 0xC1 && tag_len <= 8) {
             memcpy(info->uid, &resp[offset], tag_len);
         }
         offset += tag_len;
     }
 
+    // A0[3:5]=height(BE)、A0[5:7]=width(BE)：官方 App 的解析口径。
+    info->d1_height = ((uint16_t)info->a0_geom[3] << 8) | info->a0_geom[4];
+    info->d1_width  = ((uint16_t)info->a0_geom[5] << 8) | info->a0_geom[6];
+    // 这批屏自报 552×1536/2 色，但官方 App 强行按 552×768/4 色处理（两者字节数相同，
+    // 都是 552*768/2 = 105984）。记下来，作为"自报字段不可信"的现场标记。
+    info->geom_alias_1536 = (info->d1_width == 552 && info->d1_height == 1536 &&
+                             info->d1_colors == 2);
+
     printf("[EPD Driver] D1 Identity: Scan Direction = %s (0x%02X), A0 geometry[0]=0x%02X\n",
            info->top_down ? "TopDown (01)" : "BottomUp (00)",
            info->a1_scan[0], info->a0_geom[0]);
+    printf("[EPD Driver] D1 Fields: %ux%u %u-color fw=%u compression=%s%s (A1 tag=%02X %02X %02X)\n",
+           (unsigned)info->d1_width, (unsigned)info->d1_height, (unsigned)info->d1_colors,
+           (unsigned)info->d1_firmware,
+           info->d1_compression ? "ON" : "OFF",
+           info->geom_alias_1536 ? " [alias 552x1536/2 -> official treats as 552x768/4]" : "",
+           info->a1_scan[0], info->a1_scan[1], info->a1_scan[2]);
+    if (!info->d1_compression) {
+        // 官方实现 validate_target 明确要求 compression=true，否则 D3 不该走 LZO。
+        printf("[EPD Driver] WARN: screen reports compression OFF, but D3 stream is LZO-compressed!\n");
+    }
     return true;
 }
 
@@ -149,38 +173,24 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
 
     uint8_t resp[32];
     // 权威实现把 D4 超时设为 powerMs + 5000：屏幕要先完成内部上电预充才会回 9000。
-    uint32_t timeout = (uint32_t)power_ms + 5000;
+    // 这里再加一点余量，避免预充偏慢的屏（AGC≈200 的无源屏）还没回 9000 就被判超时。
+    uint32_t timeout = (uint32_t)power_ms + EPD_D4_TIMEOUT_EXTRA_MS;
     int attempt = 0;
     uint16_t final_sw = 0;
 
     while (attempt < 3) {
         attempt++;
-        // 【重要】这里不能拿 S(WTX) 当成功提前返回。
-        // 权威实现（PanelProtocol.write）对 D4 用的是 requireOk 语义：必须等到 9000，
-        // 超时给 powerMs+5000。屏幕回 S(WTX) 只表示"命令已收下、正在预充"，
-        // 离"高压泵真的起来了"还差得远——过早往下走会让后面的 DE 轮询打在预充窗口里，
-        // 表现为"流程全绿但画面不动"。
-        int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, false);
-
-        if (len == ISODEP_RC_WTX_ACCEPTED) {
-            // 屏幕回 S(WTX) = 命令已被收下、正在进入高压刷新，后续会停止 APDU 应答。
-            // 这是预期行为；是否真正刷出来由 Stage 6 之后的 DE 忙状态确认。
-            printf("[EPD Driver] D4 accepted (S(WTX) received, screen entering HV refresh).\n");
-            final_sw = 0x9000;
-            break;
-        }
+        // 【重要·2026-12-11 对齐 huawei-epd-pn532】S(WTX) 绝不算成功。
+        // 官方实现（epd_writer.py）对 D4 是 require_success 语义：必须等到 9000，
+        // 超时即失败、不做重试、不"兜底认定已接受"。
+        // 屏幕回 S(WTX) 只表示"命令已收下、正在预充"，离"高压泵真的起来了"还差得远；
+        // 旧代码在这里 saw_wtx 就当 9000，等于自己骗自己——这正是"网页报刷新完成、
+        // 屏幕其实一动不动"的直接来源。现在：等满 timeout 拿不到 9000 就是失败。
+        int len = isodep_transceive(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout);
 
         if (len < 2) {
-            // 屏幕可能只回 S(WTX) 就沉默（刷新期间不再应答 APDU），等不到 9000。
-            // 兜底：本帧确实收到过 S(WTX) 就说明 D4 已被接受，交给后面 DE 轮询去确认结果；
-            // 不能因为拿不到 9000 就判失败——那会连本来能刷的屏一起拦死。
-            if (isodep_last_saw_wtx()) {
-                printf("[EPD Driver] D4 accepted via S(WTX) (no 9000 within %lums); outcome verified by DE polling.\n",
-                       (unsigned long)timeout);
-                final_sw = 0x9000;
-                break;
-            }
-            printf("[EPD Driver] D4 transceive failed on attempt %d (rc=%d)\n", attempt, len);
+            printf("[EPD Driver] D4 no 9000 within %lums on attempt %d (rc=%d, saw_wtx=%d)\n",
+                   (unsigned long)timeout, attempt, len, isodep_last_saw_wtx() ? 1 : 0);
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
@@ -191,6 +201,7 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
             break;
         }
         if (final_sw == 0x6986 || final_sw == 0x68C6) {
+            // 屏幕明确拒绝（还在刷上一次/序列错）：这属于"没开始刷"，重发一次安全。
             printf("[EPD Driver] Screen reported %04X (Busy refreshing), retrying D4 (%d/3)...\n", final_sw, attempt);
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
