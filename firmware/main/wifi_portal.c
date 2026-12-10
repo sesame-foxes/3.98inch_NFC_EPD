@@ -534,61 +534,47 @@ static void nfc_refresh_worker_task(void *pvParameters)
         return;
     }
 
-    // Stage 4.5: Saturate MLCC Energy Reservoir
-    // 【2026-12-11 03:3x】2000 -> 5000ms。实测 A0 在 D4 那一刻的表现是：
-    //   卡片先回一个 S(WTX)（"命令已收下，给我更多时间"），然后【彻底沉默】16 秒，
-    //   事后再用 D1 探针也 DEAD —— 说明它不是"拒绝刷新"，而是在高压泵启动的
-    //   电流冲击下直接掉电了（A1 同样的固件同样的参数能过）。
-    // D4 之前的纯载波时间越长，储能电容越满，越有可能扛住那一瞬间的冲击。
-    printf("\n[Stage 4.5] 点阵传输完成，纯载波为 MLCC 升压电容充能 (5000ms)...\n");
-    snprintf(s_status_msg, sizeof(s_status_msg), "数据传输完成，为高压升压泵蓄能 (5000ms)...");
+    // Stage 4.5: 纯载波回血
+    // 【2026-12-11 03:4x】5000 -> 2000ms。参考实现对这块屏 pre_refresh_wait 默认是 0，
+    // 也就是说"D4 之前长时间静默保场"并不是它成功的前提。这里留 2 秒只是为了在
+    // 传图收尾后让储能稍作回补，不再靠拉长它来赌高压泵能起来。
+    printf("\n[Stage 4.5] 点阵传输完成，纯载波回血 (2000ms)...\n");
+    snprintf(s_status_msg, sizeof(s_status_msg), "数据传输完成，为高压升压泵蓄能 (2000ms)...");
     s_progress_percent = 82;
-    vTaskDelay(pdMS_TO_TICKS(5000));
+    vTaskDelay(pdMS_TO_TICKS(2000));
 
-    // Stage 5: Trigger Refresh (D4)
+    // Stage 5: Trigger Refresh (D4) —— 只发一次
     //
-    // 【2026-12-11 03:3x】D4 power 扫描：D4 第 3 字节是 `0x80 | (power_ms/100)`，
-    // 官方实现允许 100~12700ms，是个【每块屏各自的旋钮】，不是一个固定真理。
-    // 逻辑推断：预充时间越长，高压泵连续抽流的窗口越长；对于储能本来就紧的 A0，
-    // 6000ms 可能正好长到让它撑不住，短窗口反而有机会在掉电前把泵拉起来。
-    // 所以这里按 6000 → 3000 → 1500 逐级降档试，每次失败都先复场充电再试下一档。
-    // 一次运行就能把"A0 到底吃哪个值"试出来，日志会写清楚是哪一档成功的。
-    static const uint16_t d4_power_trials[] = { EPD_D4_POWER_MS, 3000, 1500 };
-    const int d4_trial_count = (int)(sizeof(d4_power_trials) / sizeof(d4_power_trials[0]));
-    bool d4_ok = false;
-    for (int t = 0; t < d4_trial_count; t++) {
-        if (t > 0) {
-            printf("\n[EPD D4] 上一档 power=%dms 无果（屏幕掉电），复场充电后换 power=%dms 再试...\n",
-                   d4_power_trials[t - 1], d4_power_trials[t]);
-            snprintf(s_status_msg, sizeof(s_status_msg),
-                     "正在换预充档位重试 D4 (%dms)...", d4_power_trials[t]);
-            if (!nfc_session_recover(&info, t)) {
-                printf("[EPD D4] 复场失败，跳过 power=%dms 这一档\n", d4_power_trials[t]);
-                continue;
-            }
-            // 复场后重新灌满储能，再给一次 5 秒纯载波
-            vTaskDelay(pdMS_TO_TICKS(5000));
-        }
-        printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4 trial %d/%d: Precharge=%dms)...\n",
-               t + 1, d4_trial_count, d4_power_trials[t]);
-        snprintf(s_status_msg, sizeof(s_status_msg),
-                 "正在触发高压电泳刷新 (D4 预充 %d ms，第 %d/%d 档)...",
-                 d4_power_trials[t], t + 1, d4_trial_count);
-        s_progress_percent = 85;
-        d4_ok = epd_trigger_refresh(d4_power_trials[t], false);
-        if (d4_ok) {
-            printf("[EPD D4] power=%dms 触发成功。\n", d4_power_trials[t]);
-            break;
-        }
-    }
-    if (!d4_ok) {
-        printf("[ERROR] 触发刷新指令响应失败（已试 %d 档 power 全部无果）！\n", d4_trial_count);
+    // 【2026-12-11 03:4x 结论性重写】上一版按 power 6000/3000/1500 逐档重试，
+    // 三档的失败形态【一字不差】：D4 发出 -> 屏幕回 S(WTX)（收下了、正在预充）
+    // -> 我们回完 WTX 应答后收到一帧被判无效丢弃 -> 之后彻底静默。
+    // 同一个形态重复三次，说明瓶颈不是 power 值，而是"重复发 D4"这个动作本身。
+    // ISO14443-4 里 S(WTX) 之后屏幕正在执行该命令，此时再灌一条新 D4 属协议违规，
+    // 屏幕要么当新命令、要么直接丢链路 —— 于是第一批之后的尝试全部无应答。
+    //
+    // 现在完全对齐参考实现：D4 只 exchange 一次，判据交给 DE 轮询（Stage 6）。
+    //   rc=1 屏幕回了 9000           -> 已确认启动
+    //   rc=2 屏幕回了 S(WTX)/6986    -> 已受理，刷新是否真的发生由 DE 判定
+    //   rc=0 无应答/明确拒绝         -> 真失败
+    printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4: Precharge=%dms, 单次发送)...\n",
+           EPD_D4_POWER_MS);
+    snprintf(s_status_msg, sizeof(s_status_msg),
+             "正在触发高压电泳刷新 (D4 预充 %d ms)...", EPD_D4_POWER_MS);
+    s_progress_percent = 85;
+    int d4_rc = epd_trigger_refresh(EPD_D4_POWER_MS, false);
+    if (d4_rc == 0) {
+        printf("[ERROR] 触发刷新指令响应失败（屏幕对 D4 无任何应答）！\n");
         snprintf(s_status_msg, sizeof(s_status_msg), "触发刷新指令响应失败！");
         s_refresh_error = true;
         s_refresh_busy = false;
         pn5180_rf_field_off();
         vTaskDelete(NULL);
         return;
+    }
+    if (d4_rc == 1) {
+        printf("[EPD D4] 屏幕回 9000，刷新已确认启动。\n");
+    } else {
+        printf("[EPD D4] 屏幕以 S(WTX)/忙状态受理了 D4，等待 DE 给出最终结果（不重发 D4）。\n");
     }
 
     // Stage 6: DE 闭环轮询等待刷新完成（对齐权威实现，不再"纯载波静默护航"）
@@ -629,8 +615,20 @@ static void nfc_refresh_worker_task(void *pvParameters)
     }
     if (refresh_confirmed) {
         printf("[EPD Driver] Refresh confirmed by DE: busy -> idle.\n");
+    } else if (d4_rc == 1) {
+        printf("[EPD Driver] DE 未观察到忙状态，但 D4 已回 9000（受理语义明确），按已启动处理。\n");
     } else {
-        printf("[WARN][EPD Driver] Refresh NOT confirmed by DE (no busy->idle transition observed).\n");
+        // 屏幕只是"受理"（S(WTX)/6986），DE 全程没看到忙状态 —— 刷新实际没有发生。
+        // 这种情况必须如实报错，不能再像旧版本那样报"大功告成"。
+        printf("[ERROR][EPD Driver] 屏幕受理了 D4 但从未进入刷新（DE 全程无 BUSY）→ 刷新未发生！\n");
+        snprintf(s_status_msg, sizeof(s_status_msg),
+                 "刷新未发生：屏幕收下了指令但没有进入高压刷新（DE 无忙状态）");
+        s_refresh_error = true;
+        s_refresh_done = false;
+        s_refresh_busy = false;
+        epd_safe_shutdown();
+        vTaskDelete(NULL);
+        return;
     }
 
     // 4-Step Safe Shutdown & RF Cut Off

@@ -48,16 +48,16 @@ extern "C" {
 // #define EPD_RECHARGE_EVERY_N 32
 // #define EPD_RECHARGE_MS      500
 
-// D4 上电等待（屏幕内部高压泵预充脉宽，单位 100ms）。
-// 权威实现默认 6000ms，可调 100~12700ms；耦合偏弱（AGC>190）的屏必须给足，
-// 否则刷新会中途掉电、画面不动。
-#define EPD_D4_POWER_MS 6000
+// D4 上电等待（屏幕内部高压泵预充脉宽，单位 100ms），合法范围 100~12700ms。
+// 【2026-12-11 03:4x 改为 2000】原先取 6000 是"给弱耦合屏多充点"的自创猜测，
+// 实测三档 6000/3000/1500 失败形态一字不差，说明这个旋钮根本不是瓶颈。
+// 参考实现 huawei-epd-pn532 对这块屏的默认值就是 2000ms（0x80|20=0x94）且能刷成功，
+// 直接采信它：刷卡时长越短，高压泵连续抽流窗口越短，对储能紧的屏越友好。
+#define EPD_D4_POWER_MS 2000
 
-// D4 等待 9000 的额外预算（权威实现取 powerMs + 5000）。
-// 【2026-12-11 对照 huawei-epd-pn532 修正】屏幕回 S(WTX) 只代表"命令已收下、正在预充"，
-// 绝不能当成功——那正是"网页报完成、屏幕没动"的来源。这里放宽到 +10000ms，
-// 让真机上预充偏慢的屏也有机会回 9000，而不是被过早判超时后走兜底假成功。
-#define EPD_D4_TIMEOUT_EXTRA_MS 10000
+// D4 等 9000 的额外预算。有了 S(WTX) 提前返回，这个预算只在"屏幕一声不吭"时才用得上，
+// 取参考实现的 powerMs + 5000 即可。
+#define EPD_D4_TIMEOUT_EXTRA_MS 5000
 
 // D4 之后的刷新等待时长与方式。
 //
@@ -73,6 +73,15 @@ extern "C" {
 #define EPD_ESCORT_PURE_CARRIER_SECONDS  0    // 已废弃：不再静默等，改为持续 DE 轮询
 #define EPD_ESCORT_POLL_MS               300  // DE 轮询间隔（权威 pollMs 范围 0~500）
 #define EPD_ESCORT_IDLE_CONFIRM          3    // 连续 N 次 IDLE 才认定完成
+
+// DE 单次查询超时：必须大于 ATS 给出的 FWT（实测 309ms），否则"活着但慢半拍"也会被
+// 当成无应答。1000ms 足够容纳 FWT + 屏幕处理，又不会让每次轮询拖太久。
+#define EPD_DE_POLL_TO_MS                1000
+// 【2026-12-11 03:4x】DE 连续无应答的容忍时长。
+// 旧规则是"连续 5 次无应答就判会话死亡"（约 9 秒）——这条规则会误杀正在预充的屏：
+// 屏幕从收下 D4 到高压泵起振之间本来就可能长时间不应答任何 APDU。
+// 改为按时间累计：只要在 30 秒内恢复应答就继续等，超过才判死。
+#define EPD_DE_SILENCE_MAX_MS            30000
 
 typedef struct {
     uint8_t block;
@@ -108,7 +117,8 @@ typedef void (*epd_escort_cb_t)(int current_sec, int total_sec, uint16_t agc, bo
 bool epd_read_identity(epd_panel_info_t *info);
 bool epd_authenticate(void);
 bool epd_transfer_packets(const epd_packet_t *packets, int count);
-bool epd_trigger_refresh(uint16_t power_ms, bool official_check);
+// D4 只发一次。返回：1=9000 已确认启动, 2=已被受理(WTX/6986)待 DE 确认, 0=失败
+int epd_trigger_refresh(uint16_t power_ms, bool official_check);
 bool epd_query_de(uint8_t *status);      // DE 忙状态查询：true=响应有效, status 1=忙 0=空闲
 // 带超时的 DE 查询：块间"就绪门控"用短超时（400ms），避免屏幕忙不应答时白等 1.5s×N 次
 bool epd_query_de_to(uint8_t *status, uint32_t timeout_ms);

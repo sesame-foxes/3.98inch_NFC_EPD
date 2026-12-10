@@ -168,7 +168,22 @@ bool epd_transfer_packets(const epd_packet_t *packets, int count) {
     return true;
 }
 
-bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
+// 【2026-12-11 03:4x 重写：D4 只发一次，判据交给 DE】
+// 上一版把 D4 当普通命令反复重发，实测（monitor_test5.txt）三档 power 全部同一形态失败：
+//   D4 发出 -> 屏幕回 S(WTX)（= 收下了，正在预充）-> 我们回 WTX 应答
+//   -> 紧接着一帧 RX 被判无效丢弃（rx_status 低位=0，高位含 CRC 错误位）
+//   -> 之后 16 秒全静默 -> 我们又重发 D4 -> 彻底无应答（连 RX 位都不置）
+// 关键错误在于**重发**：ISO14443-4 里 S(WTX) 之后屏幕正在跑这个命令，
+// 此时再灌一条新的 D4 属于协议违规，屏幕会把它当新命令或直接丢链路；
+// 正确做法是回完 WTX 就闭嘴，用 DE 去问"刷完了吗"。
+// 参考实现 epd_writer.py 也是这个结构：D4 只 exchange 一次（预算 60s），
+// 之后全部靠 READ_STATUS(F0 DE) 轮询到 busy->idle。
+//
+// 返回值（语义必须区分，否则上层无法判断"该等还是该报错"）：
+//   1 = 屏幕回了 9000，刷新已确认启动
+//   2 = 屏幕回了 S(WTX) 或 6986/68C6：命令已被收下、正在预充/忙，结果待 DE 确认
+//   0 = 真失败（无应答 / 明确拒绝）
+int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
     // D4 Format: F0 D4 <0x80 | (power_ms/100)> <official_check ? 0x00 : 0x80> 00
     uint8_t d4_cmd[5] = {
         0xF0, 0xD4,
@@ -177,71 +192,44 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
         0x00
     };
 
-    printf("[EPD Driver] Sending D4 Refresh Command (Precharge=%dms, Mode=%s)...\n",
+    printf("[EPD Driver] Sending D4 Refresh Command (Precharge=%dms, Mode=%s, single shot)...\n",
            power_ms, official_check ? "Official Check (0x00)" : "Fast Mode (0x80)");
 
     uint8_t resp[32];
-    // 权威实现把 D4 超时设为 powerMs + 5000：屏幕要先完成内部上电预充才会回 9000。
-    // 这里再加一点余量，避免预充偏慢的屏（AGC≈200 的无源屏）还没回 9000 就被判超时。
+    // return_on_wtx=true：屏幕一申请延时，我们就回 WTX 应答并立刻返回，
+    // 不再空耗十几秒等一个它可能根本不会给的 9000。
     uint32_t timeout = (uint32_t)power_ms + EPD_D4_TIMEOUT_EXTRA_MS;
-    int attempt = 0;
-    uint16_t final_sw = 0;
+    int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, true);
 
-    // 【2026-12-11 03:3x】内部重试 3 -> 2 轮。
-    // 上层现在会做"换 power 档位 + 复场充电"的多轮尝试，这里再叠 3 轮会让单次失败
-    // 最坏拖到 3×16s=48s，多个档位一叠加就超过两分钟。实测无应答（卡掉电）时
-    // 原地重发从来没有救回来过——救回来的都是"复场"（关场→开场），那是上层的活。
-    while (attempt < 2) {
-        attempt++;
-        // 【重要·2026-12-11 对齐 huawei-epd-pn532】S(WTX) 绝不算成功。
-        // 官方实现（epd_writer.py）对 D4 是 require_success 语义：必须等到 9000，
-        // 超时即失败、不做重试、不"兜底认定已接受"。
-        // 屏幕回 S(WTX) 只表示"命令已收下、正在预充"，离"高压泵真的起来了"还差得远；
-        // 旧代码在这里 saw_wtx 就当 9000，等于自己骗自己——这正是"网页报刷新完成、
-        // 屏幕其实一动不动"的直接来源。现在：等满 timeout 拿不到 9000 就是失败。
-        int len = isodep_transceive(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout);
-
-        if (len < 2) {
-            printf("[EPD Driver] D4 no 9000 within %lums on attempt %d (rc=%d, saw_wtx=%d)\n",
-                   (unsigned long)timeout, attempt, len, isodep_last_saw_wtx() ? 1 : 0);
-            vTaskDelay(pdMS_TO_TICKS(500));
-            continue;
-        }
-
-        final_sw = ((uint16_t)resp[len - 2] << 8) | resp[len - 1];
-        if (final_sw == 0x9000) {
-            printf("[EPD Driver] D4 accepted (SW=9000, panel precharging %dms).\n", power_ms);
-            break;
-        }
-        if (final_sw == 0x6986 || final_sw == 0x68C6) {
-            // 屏幕明确拒绝（还在刷上一次/序列错）：这属于"没开始刷"，重发一次安全。
-            printf("[EPD Driver] Screen reported %04X (Busy refreshing), retrying D4 (%d/2)...\n", final_sw, attempt);
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            continue;
-        }
-        if (final_sw == 0x6985 || final_sw == 0x6982) {
-            printf("[EPD Driver] D4 rejected: security state lost (SW=%04X). Session must be rebuilt.\n", final_sw);
-            return false;
-        }
-        break;
+    if (len == ISODEP_RC_WTX_ACCEPTED) {
+        printf("[EPD Driver] D4 accepted via S(WTX): panel asked for more time, entering refresh. "
+               "Outcome now decided by DE polling, NOT by resending D4.\n");
+        return 2;
     }
 
-    if (final_sw != 0x9000) {
-        printf("[EPD Driver] D4 Refresh start failed: SW=%04X (%s)\n", final_sw, isodep_sw_string(final_sw));
-        // 【诊断】D4 拿不到 9000 时，用 D1（5 字节短帧）判一下会话还在不在：
-        //   ALIVE -> D4 被拒/预充太慢（参数或屏幕状态问题，改超时/power 有意义）
-        //   DEAD  -> 卡掉电或复位（物理层/储能问题，改参数毫无意义，必须重场充电）
-        // 没有这一行，D4 失败只能靠猜。
-        uint8_t d1r[128];
-        int d1len = isodep_transceive(CMD_D1, sizeof(CMD_D1), d1r, sizeof(d1r), 2000);
-        printf("[EPD Driver] D4 diagnose: D1 probe=%s (len=%d, AGC=%u, saw_wtx=%d)\n",
-               d1len >= 2 ? "ALIVE" : "DEAD", d1len, pn5180_get_agc(),
-               isodep_last_saw_wtx() ? 1 : 0);
-        return false;
+    if (len < 2) {
+        printf("[EPD Driver] D4 no answer (rc=%d, saw_wtx=%d, AGC=%u). No resend: "
+               "a second D4 while the panel is precharging violates ISO14443-4.\n",
+               len, isodep_last_saw_wtx() ? 1 : 0, pn5180_get_agc());
+        return 0;
     }
 
-    printf("[EPD Driver] D4 Refresh Command Accepted (SW=9000)!\n");
-    return true;
+    uint16_t sw = ((uint16_t)resp[len - 2] << 8) | resp[len - 1];
+    if (sw == 0x9000) {
+        printf("[EPD Driver] D4 accepted (SW=9000, panel precharging %dms).\n", power_ms);
+        return 1;
+    }
+    if (sw == 0x6986 || sw == 0x68C6) {
+        // 屏幕明确回"忙/序列错"：它已经在刷上一次，命令被受理进队列，等 DE 即可。
+        printf("[EPD Driver] D4 answered %04X (panel busy/sequence) -> treat as accepted, wait via DE.\n", sw);
+        return 2;
+    }
+    if (sw == 0x6985 || sw == 0x6982) {
+        printf("[EPD Driver] D4 rejected: security state lost (SW=%04X). Session must be rebuilt.\n", sw);
+        return 0;
+    }
+    printf("[EPD Driver] D4 Refresh start failed: SW=%04X (%s)\n", sw, isodep_sw_string(sw));
+    return 0;
 }
 
 bool epd_query_de_to(uint8_t *status, uint32_t timeout_ms) {
@@ -281,8 +269,8 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
 
     uint32_t total_ms = (uint32_t)hold_seconds * 1000u;
     uint32_t elapsed = 0;
+    uint32_t silent_ms = 0;      // 累计"连续无应答"的时长（有应答即清零）
     int idle_streak = 0;
-    int consecutive_lost = 0;
     int last_sec = -1;
     s_refresh_busy_seen = false;
 
@@ -295,8 +283,8 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
         }
 
         uint8_t st = 0xFF;
-        if (epd_query_de(&st)) {
-            consecutive_lost = 0;
+        if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
+            silent_ms = 0;
             if (st == 0x01) {
                 s_refresh_busy_seen = true;
                 idle_streak = 0;
@@ -313,12 +301,14 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
                 }
             }
         } else {
-            consecutive_lost++;
             idle_streak = 0;
-            printf("\r[EPD Driver] DE: no answer %d/5 t=%4lums/%ds AGC=%d...   ",
-                   consecutive_lost, (unsigned long)elapsed, hold_seconds, agc);
-            if (consecutive_lost >= 5) {
-                printf("\n[EPD Driver] DE lost 5 consecutive times: NFC session dead during refresh.\n");
+            silent_ms += EPD_ESCORT_POLL_MS + EPD_DE_POLL_TO_MS;
+            printf("\r[EPD Driver] DE: no answer (silent %4lums/%dms) t=%4lums/%ds AGC=%d...   ",
+                   (unsigned long)silent_ms, EPD_DE_SILENCE_MAX_MS,
+                   (unsigned long)elapsed, hold_seconds, agc);
+            if (silent_ms >= EPD_DE_SILENCE_MAX_MS) {
+                printf("\n[EPD Driver] DE silent for %lums (>%dms): NFC session dead during refresh.\n",
+                       (unsigned long)silent_ms, EPD_DE_SILENCE_MAX_MS);
                 return false;
             }
         }
