@@ -39,49 +39,61 @@ const char* isodep_sw_string(uint16_t sw) {
     }
 }
 
+// 【2026-12-11 04:1x 寻卡诊断】把"探不到卡"拆成可区分的几种：
+//   1 = RF 配置加载失败（SPI/前端问题）
+//   2 = 0x7A/0x52 无 ATQA（空中无应答：卡不答、场太弱、或卡不在场）
+//   3 = 防冲突无应答 / BCC 错
+//   4 = SELECT 无 SAK
+//   0 = 成功
+// 之前这函数全静默返回 false，18 秒 60 次失败也看不出是 SPI 挂了还是卡没答。
+int s_poll_fail_stage = 0;
+int iso14443a_last_fail_stage(void) { return s_poll_fail_stage; }
+
 bool iso14443a_poll_and_activate(uint8_t *uid, uint8_t *sak) {
     uint8_t buffer[10] = {0};
     uint8_t cmd[10] = {0};
+    s_poll_fail_stage = 0;
 
     pn5180_write_register_and(REG_SYSTEM_CONFIG, 0xFFFFFFF8);
-    if (!pn5180_load_rf_config(0x00, 0x80)) return false;
-    if (!pn5180_write_register_and(REG_SYSTEM_CONFIG, 0xFFFFFFBF)) return false;
-    if (!pn5180_write_register_and(REG_CRC_RX_CONFIG, 0xFFFFFFFE)) return false;
-    if (!pn5180_write_register_and(REG_CRC_TX_CONFIG, 0xFFFFFFFE)) return false;
+    if (!pn5180_load_rf_config(0x00, 0x80)) { s_poll_fail_stage = 1; return false; }
+    if (!pn5180_write_register_and(REG_SYSTEM_CONFIG, 0xFFFFFFBF)) { s_poll_fail_stage = 1; return false; }
+    if (!pn5180_write_register_and(REG_CRC_RX_CONFIG, 0xFFFFFFFE)) { s_poll_fail_stage = 1; return false; }
+    if (!pn5180_write_register_and(REG_CRC_TX_CONFIG, 0xFFFFFFFE)) { s_poll_fail_stage = 1; return false; }
 
     // 1. 发 7-bit 0x7A 专用唤醒短帧
     cmd[0] = 0x7A;
-    if (!pn5180_send_data(cmd, 1, 0x07)) return false;
+    if (!pn5180_send_data(cmd, 1, 0x07)) { s_poll_fail_stage = 2; return false; }
 
-    if (!pn5180_read_data(2, buffer)) return false;
+    if (!pn5180_read_data(2, buffer)) { s_poll_fail_stage = 2; return false; }
     if (buffer[0] != 0x04 || buffer[1] != 0x00) {
         // 备选 0x52 (WUPA)
         cmd[0] = 0x52;
-        if (!pn5180_send_data(cmd, 1, 0x07)) return false;
-        if (!pn5180_read_data(2, buffer)) return false;
-        if (buffer[0] != 0x04 || buffer[1] != 0x00) return false;
+        if (!pn5180_send_data(cmd, 1, 0x07)) { s_poll_fail_stage = 2; return false; }
+        if (!pn5180_read_data(2, buffer)) { s_poll_fail_stage = 2; return false; }
+        if (buffer[0] != 0x04 || buffer[1] != 0x00) { s_poll_fail_stage = 2; return false; }
     }
 
     // 2. 发防冲突 CL1 (0x93 0x20，无 CRC)
     cmd[0] = 0x93;
     cmd[1] = 0x20;
-    if (!pn5180_send_data(cmd, 2, 0x00)) return false;
-    if (!pn5180_read_data(5, cmd + 2)) return false;
+    if (!pn5180_send_data(cmd, 2, 0x00)) { s_poll_fail_stage = 3; return false; }
+    if (!pn5180_read_data(5, cmd + 2)) { s_poll_fail_stage = 3; return false; }
 
     // 校验 BCC
     if ((cmd[2] ^ cmd[3] ^ cmd[4] ^ cmd[5]) != cmd[6]) {
+        s_poll_fail_stage = 3;
         return false;
     }
 
     // 3. 开启硬件 CRC 校验 (SELECT 帧带 CRC)
-    if (!pn5180_write_register_or(REG_CRC_RX_CONFIG, 0x01)) return false;
-    if (!pn5180_write_register_or(REG_CRC_TX_CONFIG, 0x01)) return false;
+    if (!pn5180_write_register_or(REG_CRC_RX_CONFIG, 0x01)) { s_poll_fail_stage = 3; return false; }
+    if (!pn5180_write_register_or(REG_CRC_TX_CONFIG, 0x01)) { s_poll_fail_stage = 3; return false; }
 
     // 4. 发 Select CL1 (0x93 0x70 + 4 字节 UID + 1 字节 BCC)
     cmd[0] = 0x93;
     cmd[1] = 0x70;
-    if (!pn5180_send_data(cmd, 7, 0x00)) return false;
-    if (!pn5180_read_data(1, buffer + 2)) return false;
+    if (!pn5180_send_data(cmd, 7, 0x00)) { s_poll_fail_stage = 4; return false; }
+    if (!pn5180_read_data(1, buffer + 2)) { s_poll_fail_stage = 4; return false; }
 
     *sak = buffer[2];
     for (int i = 0; i < 4; i++) {

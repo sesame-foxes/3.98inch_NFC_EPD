@@ -155,10 +155,24 @@ static bool nfc_poll_card(uint8_t *uid, uint8_t *sak, int max_polls)
     vTaskDelay(pdMS_TO_TICKS(150));
 
     for (int i = 0; i < max_polls; i++) {
-        if (iso14443a_poll_and_activate(uid, sak)) return true;
+        if (iso14443a_poll_and_activate(uid, sak)) {
+            printf("[NFC Poll] 第 %d 次探卡成功 AGC=%u\n", i + 1, pn5180_get_agc());
+            return true;
+        }
+        // 【2026-12-11 04:1x】寻卡失败必须可见：否则 60 次静默失败时分不清
+        // "SPI 挂"、"RF 场没开"、"卡不答话"三种完全不同的故障。
+        // stage: 1=RF配置/寄存器 2=0x7A/0x52 无 ATQA 3=防冲突无应答 4=SELECT 无 SAK
+        if (i < 3 || (i % 10) == 9) {
+            printf("[NFC Poll] 第 %d 次未探到 (stage=%d, AGC=%u)\n",
+                   i + 1, iso14443a_last_fail_stage(), pn5180_get_agc());
+        }
+        // 关场复位：50ms -> 800ms。
+        // 无源屏的储能电容要支撑整幅刷新，容量不小，50ms 根本放不完电；
+        // 卡片若停在 ACTIVE/执行态（例如上一轮收下 D4 后被不合规应答打断），
+        // 短关场不会让它复位，0x7A 就永远不答 —— 表现为"换了三块屏都寻不到卡"。
         if (i % 6 == 5) {
             pn5180_rf_field_off();
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(800));
             pn5180_rf_field_on();
             vTaskDelay(pdMS_TO_TICKS(150));
         }
@@ -288,8 +302,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
 
     uint8_t uid[4] = {0};
     uint8_t sak = 0;
-    if (!nfc_poll_card(uid, &sak, 60)) {
-        printf("[WARN][NFC Escort] 18秒内未检测到墨水屏，已取消本次刷屏。\n");
+    if (!nfc_poll_card(uid, &sak, 45)) {
+        printf("[WARN][NFC Escort] 寻卡超时（45 次轮询），未检测到墨水屏，已取消本次刷屏。\n");
         snprintf(s_status_msg, sizeof(s_status_msg), "寻卡超时，未检测到 3.98 寸墨水屏！");
         s_refresh_error = true;
         s_refresh_busy = false;
