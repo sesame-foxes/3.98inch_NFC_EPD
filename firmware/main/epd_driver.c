@@ -85,13 +85,22 @@ bool epd_read_identity(epd_panel_info_t *info) {
 
 bool epd_authenticate(void) {
     uint8_t resp[64];
-    int len = isodep_transceive(CMD_D8, sizeof(CMD_D8), resp, sizeof(resp), 1500);
+    int len = isodep_transceive(CMD_D8, sizeof(CMD_D8), resp, sizeof(resp), 3000);
     uint16_t sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
 
-    if (sw == 0x6985) {
-        printf("[EPD Driver] D8 reported 6985 (PIN required), validating standard PIN...\n");
-        // Verify PIN
-        len = isodep_transceive(CMD_PIN, sizeof(CMD_PIN), resp, sizeof(resp), 1500);
+    // 【2026-12-11 03:2x】D8 只要不是 9000，就必须走 PIN 兜底，不能直接判失败。
+    // 现场（monitor_test3.txt）出现过：复场激活后 D1（5 字节）读得回来，
+    // 紧接着 D8（10 字节）却 SW=0000 无应答，旧逻辑立刻 return false，
+    // 上层随即打"屏幕可能已离开天线"并【放弃整个刷屏任务】——屏幕明明就在天线上。
+    // 储能边缘状态下，屏幕对短帧还能应答、对长帧会丢，这不是"卡没了"。
+    if (sw != 0x9000) {
+        if (sw == 0x6985) {
+            printf("[EPD Driver] D8 reported 6985 (PIN required), validating standard PIN...\n");
+        } else {
+            printf("[EPD Driver] D8 gave SW=%04X (%s), falling back to PIN auth anyway...\n",
+                   sw, isodep_sw_string(sw));
+        }
+        len = isodep_transceive(CMD_PIN, sizeof(CMD_PIN), resp, sizeof(resp), 2000);
         sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
         if (sw != 0x9000) {
             printf("[EPD Driver] PIN verification failed: SW=%04X (%s)\n", sw, isodep_sw_string(sw));
@@ -100,7 +109,7 @@ bool epd_authenticate(void) {
         printf("[EPD Driver] PIN verified successfully (9000)\n");
 
         // Re-check D8
-        len = isodep_transceive(CMD_D8, sizeof(CMD_D8), resp, sizeof(resp), 1500);
+        len = isodep_transceive(CMD_D8, sizeof(CMD_D8), resp, sizeof(resp), 3000);
         sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
     }
 
@@ -215,6 +224,15 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
 
     if (final_sw != 0x9000) {
         printf("[EPD Driver] D4 Refresh start failed: SW=%04X (%s)\n", final_sw, isodep_sw_string(final_sw));
+        // 【诊断】D4 拿不到 9000 时，用 D1（5 字节短帧）判一下会话还在不在：
+        //   ALIVE -> D4 被拒/预充太慢（参数或屏幕状态问题，改超时/power 有意义）
+        //   DEAD  -> 卡掉电或复位（物理层/储能问题，改参数毫无意义，必须重场充电）
+        // 没有这一行，D4 失败只能靠猜。
+        uint8_t d1r[128];
+        int d1len = isodep_transceive(CMD_D1, sizeof(CMD_D1), d1r, sizeof(d1r), 2000);
+        printf("[EPD Driver] D4 diagnose: D1 probe=%s (len=%d, AGC=%u, saw_wtx=%d)\n",
+               d1len >= 2 ? "ALIVE" : "DEAD", d1len, pn5180_get_agc(),
+               isodep_last_saw_wtx() ? 1 : 0);
         return false;
     }
 

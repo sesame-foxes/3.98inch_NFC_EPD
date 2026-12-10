@@ -144,7 +144,9 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 // 6 -> 8：允许"自适应块间隙 400→800→1200"这三级收敛各失败一次还有余量
 // 断点续传模式下需要更多轮：实测单次会话续航 16~30 包，56 包约需 2~4 个会话，
 // 留 15 次余量（每多轮成本仅 3.8s 重建 + 3s 预充）。
-#define EPD_MAX_SESSION_RECOVER   15
+// 【2026-12-11 03:2x】15 -> 40：A0 在现场出现过"单次会话只撑 6~7 包"（monitor_test3.txt），
+// 56 包按 6 包/轮要 9~10 轮，15 次余量太险；40 轮的代价上限也只是几分钟，但能保证走完。
+#define EPD_MAX_SESSION_RECOVER   40
 #define EPD_RECOVER_POLL_TRIES    20
 
 static bool nfc_poll_card(uint8_t *uid, uint8_t *sak, int max_polls)
@@ -395,6 +397,15 @@ static void nfc_refresh_worker_task(void *pvParameters)
             // 拿它当"会话是否存活"的判据，会把活着的会话一律判死，直接跳到重建。
             // 正确的探活就是协议本身：卡若还活着，同一块号重发必回 9000 / R(ACK) / 6986；
             // 全部尝试都无应答，才说明会话真的死了，此时才重建。
+            //
+            // 【2026-12-11 03:2x 加入快速判死】屏幕一旦进入"沉默"状态，再怎么重发都不会响，
+            // 每次 5s 超时（传输层内部还重发一次，实测 10.28s）纯属浪费——
+            // monitor_test3.txt 里 3 轮 × 10.3s ≈ 31s 全耗在这上面，期间卡片只会越来越凉。
+            // 因此第 2 次仍无应答就直接转重建会话，让复场（关场→开场→RATS）去救它。
+            if (len == ISODEP_RC_NO_RESPONSE && attempt + 1 >= 2) {
+                session_broken = true;
+                break;
+            }
             vTaskDelay(pdMS_TO_TICKS(EPD_PKT_RETRY_GAP_MS));
         }
 
@@ -452,10 +463,17 @@ static void nfc_refresh_worker_task(void *pvParameters)
                      recoveries, EPD_MAX_SESSION_RECOVER);
 
             if (!nfc_session_recover(&info, recoveries)) {
-                printf("\n[ERROR] 会话重建失败，屏幕可能已离开天线！\n");
-                snprintf(s_status_msg, sizeof(s_status_msg), "会话重建失败，屏幕可能已离开天线！");
-                fatal = true;
-                break;
+                // 【2026-12-11 03:2x】一次重建失败【不等于】屏幕没了，必须继续重试。
+                // monitor_test3.txt 里就是这样翻车的：复场后 RATS/D1 全部成功，
+                // 只有 D8（10 字节长帧）无应答，旧逻辑立刻判"屏幕可能已离开天线"并
+                // 结束整个任务 —— 可屏幕明明还在（AGC=198，D1 刚读回 48 字节 TLV）。
+                // 正确的做法是：这一轮算一次失败，间隔一下再来，直到 recoveries 耗尽。
+                printf("\n[NFC Recover] 第 %d/%d 次重建未成功（RATS/D1/PIN 某步失手），稍后重试...\n",
+                       recoveries, EPD_MAX_SESSION_RECOVER);
+                snprintf(s_status_msg, sizeof(s_status_msg),
+                         "会话重建未成功，正在重试 (%d/%d)...", recoveries, EPD_MAX_SESSION_RECOVER);
+                vTaskDelay(pdMS_TO_TICKS(1500));
+                continue;
             }
             printf("[NFC Recover] 会话已重建\n");
             resume_rewind_to_block_start(&pkt_index, &ram_off);
