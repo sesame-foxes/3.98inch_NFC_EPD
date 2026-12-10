@@ -79,9 +79,9 @@ extern "C" {
 // 等不到主机指令时可能根本不起刷——这正是"A1 能刷、A0 刷不动"最合理的解释方向。
 // 因此纯载波阶段彻底取消（=0），改为全程 DE 闭环轮询。
 // 注意：屏幕刷新期间 DE 是必须应答的，权威实现对该查询用 requireOk 语义。
-#define EPD_ESCORT_HOLD_SECONDS          90   // 权威上限 90s；真正刷完会提前返回
+#define EPD_ESCORT_HOLD_SECONDS          300  // 【05:1x】90 -> 300：无源屏一次电泳刷新可能远超 90s
 #define EPD_ESCORT_PURE_CARRIER_SECONDS  0    // 已废弃：不再静默等，改为持续 DE 轮询
-#define EPD_ESCORT_POLL_MS               300  // DE 轮询间隔（权威 pollMs 范围 0~500）
+#define EPD_ESCORT_POLL_MS               2000 // 【05:1x】300 -> 2000：DE 太密可能打扰屏幕自身的刷新时序
 #define EPD_ESCORT_IDLE_CONFIRM          3    // 连续 N 次 IDLE 才认定完成
 
 // DE 单次查询超时：必须大于 ATS 给出的 FWT（实测 309ms），否则"活着但慢半拍"也会被
@@ -90,10 +90,27 @@ extern "C" {
 // 【2026-12-11 03:4x】DE 连续无应答的容忍时长。
 // 旧规则是"连续 5 次无应答就判会话死亡"（约 9 秒）——这条规则会误杀正在预充的屏：
 // 屏幕从收下 D4 到高压泵起振之间本来就可能长时间不应答任何 APDU。
-// 改为按时间累计：只要在 60 秒内恢复应答就继续等，超过才判死。
+// 改为按时间累计：静默时长超过上限才判死，期间只要恢复应答就继续等。
 // 【2026-12-11 05:0x】30s -> 60s：test7/test9 两次都是 D4 后 31s 判死，
 // 恰好卡在旧上限上。若屏幕真在刷（一次电泳刷新 15~25s 很常见），这个上限会亲手掐死它。
-#define EPD_DE_SILENCE_MAX_MS            60000
+// 【2026-12-11 05:1x】60s -> 300s。test10 的形态是"D4 前 DE 能答 BUSY，D4 后 62 秒零应答"。
+// 如果屏幕真的在刷，60 秒对无源屏完全可能不够（一次电泳刷新 1~5 分钟都正常）；
+// 如果它没在刷，多等也不会更糟 —— 反正场本来就要保持。判死交给整个 hold 上限。
+#define EPD_DE_SILENCE_MAX_MS            300000
+
+// 整个流程开始前的"冷复位"关场时长。
+// 【2026-12-11 05:1x 关键】monitor_test10.txt 的 Stage 4.8 拿到一个从未见过的读数：
+//   [EPD PRE-DE] 1/3: answered, status=01 (BUSY)   <= D4 之前屏幕就报"忙"
+// 说明屏幕把【上一轮】没跑完的刷新任务带进了本轮，状态机一直卡在 BUSY。
+// 这种残留只能靠彻底断电清掉：关场后 3.3V 储能电容要放到 MCU 复位阈值以下，
+// 800ms 不够（Recover 里那 800ms 只能让它退回 IDLE，清不掉 pending 任务），
+// 这里给 5 秒，让屏幕真的从零启动一次。
+#define EPD_PRE_FLOW_RESET_MS 5000
+
+// D4 发出后的纯载波静默期（不发送任何 APDU）。
+// 屏幕收到 D4 就回 S(WTX) 申请延时，接着进入预充（power 字节 = 2000ms），
+// 这段时间任何 I-block（包括 DE）都可能被它判为"主机在插队"。给 4 倍预充时长。
+#define EPD_POST_D4_CARRIER_MS 8000
 
 typedef struct {
     uint8_t block;

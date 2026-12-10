@@ -296,6 +296,18 @@ static void nfc_refresh_worker_task(void *pvParameters)
     printf("  [NFC Auto-Escort] 开始执行墨水屏单次物理刷屏护航 (RAM 内存直传 %d 分包)...\n", s_packet_count);
     printf("==========================================================\n");
 
+    // Stage 0: 冷复位（关场静置，让屏幕彻底掉电）
+    // 【2026-12-11 05:1x】monitor_test10.txt 的 Stage 4.8 拍到一个此前从未见过的事实：
+    //   [EPD PRE-DE] 1/3: answered, status=01 (BUSY)   —— D4 还没发，屏幕就报"忙"
+    // 即：屏幕把上一轮没跑完的刷新任务带进了本轮。Recover 里那 800ms 关场只能让它退回
+    // IDLE 层，清不掉 pending 任务；只有让它真正掉电重启，状态机才会归零。
+    // 这也是"每次改参数都在同一形态上失败"的可能原因之一：我们一直在污染状态下做实验。
+    printf("\n[Stage 0/6] 冷复位：关场静置 %dms，清除屏幕上一轮残留的 BUSY 状态...\n",
+           EPD_PRE_FLOW_RESET_MS);
+    snprintf(s_status_msg, sizeof(s_status_msg), "正在冷复位屏幕（关场 %dms）...", EPD_PRE_FLOW_RESET_MS);
+    pn5180_rf_field_off();
+    vTaskDelay(pdMS_TO_TICKS(EPD_PRE_FLOW_RESET_MS));
+
     // Stage 1: Card polling
     snprintf(s_status_msg, sizeof(s_status_msg), "正在寻卡 (请确保墨水屏平放在 NFC 天线正中)...");
     s_progress_percent = 25;
@@ -567,15 +579,31 @@ static void nfc_refresh_worker_task(void *pvParameters)
     //   b) 这里就零应答                      -> DE 在刷新前不可用，Stage 6 的判据从根上不成立
     // 两种情况对应完全不同的修法，所以必须留下这条读数。
     printf("\n[Stage 4.8] D4 前置探活：DE 查询 3 次（确认刷新启动前链路是否活着）...\n");
+    int pre_de_busy = 0, pre_de_idle = 0, pre_de_none = 0;
     for (int i = 0; i < 3; i++) {
         uint8_t st = 0xFF;
         if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
             printf("[EPD PRE-DE] %d/3: answered, status=%02X (%s) AGC=%u\n",
                    i + 1, st, (st == 0x01) ? "BUSY" : "IDLE", pn5180_get_agc());
+            if (st == 0x01) pre_de_busy++; else pre_de_idle++;
         } else {
             printf("[EPD PRE-DE] %d/3: no answer (AGC=%u)\n", i + 1, pn5180_get_agc());
+            pre_de_none++;
         }
         vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    // 这条解读决定了后面怎么走，务必让它显式出现在日志里：
+    //   全 IDLE  -> 冷复位成功，屏幕干净，"BUSY 是残留任务" 成立
+    //   仍有 BUSY -> 冷复位 5 秒也没清掉，说明 BUSY 不是残留状态，而是这块屏的常态，
+    //                或者它真的在刷（此时 D4 会被它当成"插队"直接无视）
+    //   全 no answer -> DE 在刷新前不可用，Stage 6 的判据从根上不成立
+    if (pre_de_idle == 3) {
+        printf("[EPD PRE-DE] 判定：冷复位后屏幕已回到 IDLE，状态机干净。\n");
+    } else if (pre_de_busy > 0) {
+        printf("[EPD PRE-DE] 判定：冷复位后仍报 BUSY（%d/3）。BUSY 不是残留任务 —— "
+               "要么屏幕真在刷，要么这是它的常态。此时发 D4 很可能被判为插队。\n", pre_de_busy);
+    } else {
+        printf("[EPD PRE-DE] 判定：DE 在刷新前完全无应答（%d/3），Stage 6 的 DE 判据不可用。\n", pre_de_none);
     }
 
     // Stage 5: Trigger Refresh (D4) —— 单次发送，但先给足能量
@@ -615,6 +643,23 @@ static void nfc_refresh_worker_task(void *pvParameters)
         printf("[EPD D4] 屏幕回 9000，刷新已确认启动。\n");
     } else {
         printf("[EPD D4] 屏幕以 S(WTX) 受理了 D4（未回最终状态字），转 DE 判定是否真的起刷。\n");
+    }
+
+    // Stage 5.5: D4 之后的纯载波静默期
+    // 屏幕回 S(WTX) 后就进预充（D4 里的 power=2000ms），这段时间它对任何 I-block 都
+    // 可能不作答。先给 4 倍预充时长纯载波，不插任何帧，避免"主机插队"被判协议错；
+    // 之后才转 DE 轮询。这里每秒打印一次 AGC，用来看天线负载有没有变化。
+    printf("\n[Stage 5.5] D4 后纯载波静默 %dms（不发送任何帧，只保场）...\n", EPD_POST_D4_CARRIER_MS);
+    snprintf(s_status_msg, sizeof(s_status_msg), "屏幕预充中，保持载波供电 (%dms)...", EPD_POST_D4_CARRIER_MS);
+    {
+        int steps = EPD_POST_D4_CARRIER_MS / 1000;
+        for (int i = 0; i < steps; i++) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            printf("[EPD D4] carrier %ds/%ds AGC=%u\n", i + 1, steps, pn5180_get_agc());
+        }
+        if (EPD_POST_D4_CARRIER_MS % 1000) {
+            vTaskDelay(pdMS_TO_TICKS(EPD_POST_D4_CARRIER_MS % 1000));
+        }
     }
 
     // Stage 6: DE 闭环轮询等待刷新完成（对齐权威实现，不再"纯载波静默护航"）
