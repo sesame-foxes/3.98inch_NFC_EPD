@@ -130,16 +130,28 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 // 恰好对应 56 个 2000 字节块（高度可压缩图，每块压成 ~150 字节，sub 恒为 0），
 // 也就是【每一个包都是块末包】。我们把超时压到 1500ms 后，屏幕还没来得及
 // 提交完就被判定"无应答"，随后连带重发/重建会话把它彻底推入沉默。
-// 800ms -> 3000ms，1500ms -> 5000ms（与权威实现对齐）。
-#define EPD_PKT_TIMEOUT_MS        3000
-#define EPD_PKT_TIMEOUT_LAST_MS   5000
+// 【2026-12-11 05:2x 反向修正：3000/5000 -> 800/1000】
+// 上面"权威实现 5000ms"的推论被本工程自己的实测推翻了。monitor_test10.txt 统计了
+// 全部 56 个块末包的应答耗时：avg=54ms、max=67ms，连同解压+帧缓存写入一起算在内。
+// 也就是屏幕处理一块只要约 60 毫秒，5000ms 是它实际耗时的 75 倍，纯属空等。
+//
+// 代价是灾难性的：一旦失步，一次 isodep_transceive 内部会重发 1 次，就是 2×5000=10.3s，
+// 外层再按 attempt 重来，实测单个失败包吃掉 5326+10285 ≈ 15.6 秒，test10 里共 3 次 ≈ 47s。
+// 这 47 秒没有换来任何一次成功（两次都是彻底静默，重发根本不可能改变结果）。
+//
+// 新值：普通包 800ms（10× 实测 max，且 > ATS 的 FWT=309ms 两倍以上），
+//       块末包 1000ms（留出解压抖动的余量）。
+#define EPD_PKT_TIMEOUT_MS        800
+#define EPD_PKT_TIMEOUT_LAST_MS   1000
 // 包级尝试：传输层内部已做同块号重发，这里 3 轮足够；超时一次就是 5s，
 // 再多轮只是把"屏幕正在提交"拖成"屏幕彻底失步"。
 // 【2026-12-11 03:0x】由 2 提到 3：删掉 DE 探活后，重发本身就是唯一的探活手段，
 // 多给一轮可以在"屏幕只是慢"的情况下保住会话，不必重建（重建要重传整块）。
-#define EPD_PKT_ATTEMPTS          3
+// 【2026-12-11 05:2x】3 -> 2：配合下方"首次无应答立刻重建"，第 2 次尝试几乎不会被用到，
+// 保留它是为了覆盖"屏幕偶发漏答一帧但链路还活着"这种真正值得重发的场景。
+#define EPD_PKT_ATTEMPTS          2
 // 重发前的纯载波间隔：屏幕忙时不连发，避免把半接收的帧塞进它正在提交的窗口
-#define EPD_PKT_RETRY_GAP_MS      300
+#define EPD_PKT_RETRY_GAP_MS      100
 #define EPD_PKT_BLOCKHEAD_RETRY_GAP_MS 300
 // 6 -> 8：允许"自适应块间隙 400→800→1200"这三级收敛各失败一次还有余量
 // 断点续传模式下需要更多轮：实测单次会话续航 16~30 包，56 包约需 2~4 个会话，
@@ -365,6 +377,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
     uint32_t pkt_ms_max = 0;
     uint64_t pkt_ms_sum = 0;
     uint32_t pkt_ms_cnt = 0;
+    // 【2026-12-11 05:2x】给 Stage 4 打总耗时。之前只有"包数 + 平均应答"，没有总时长，
+    // 每次评估传输速度都得靠外部日志时间戳反推 —— 这正是之前把"112 秒充电间隙"
+    // 误当成"通信本身慢"的原因。现在直接打印，作为下一轮调间隙的唯一依据。
+    int64_t t_stage4 = esp_timer_get_time();
+    int session_pkt_start = 0;   // 本次会话开始的包号，用于统计"单次会话续航"
 
     while (pkt_index < s_packet_count) {
         if (ram_off + 7 > s_total_wire_bytes) {
@@ -424,11 +441,16 @@ static void nfc_refresh_worker_task(void *pvParameters)
             // 正确的探活就是协议本身：卡若还活着，同一块号重发必回 9000 / R(ACK) / 6986；
             // 全部尝试都无应答，才说明会话真的死了，此时才重建。
             //
-            // 【2026-12-11 03:2x 加入快速判死】屏幕一旦进入"沉默"状态，再怎么重发都不会响，
-            // 每次 5s 超时（传输层内部还重发一次，实测 10.28s）纯属浪费——
-            // monitor_test3.txt 里 3 轮 × 10.3s ≈ 31s 全耗在这上面，期间卡片只会越来越凉。
-            // 因此第 2 次仍无应答就直接转重建会话，让复场（关场→开场→RATS）去救它。
-            if (len == ISODEP_RC_NO_RESPONSE && attempt + 1 >= 2) {
+            // 【2026-12-11 03:2x 加入快速判死】
+            // 【2026-12-11 05:2x 再收紧：第 2 次 -> 第 1 次】
+            // monitor_test10.txt 的失败形态是"重发 100% 无效"：
+            //   Packet[13] attempt1 waited=5326  -> attempt2 waited=10285 -> 仍然全静默
+            //   Packet[22] attempt1 waited=5326  -> attempt2 waited=10285 -> 仍然全静默
+            // 两次都证明：屏幕一旦静默，重发（哪怕换成块号原样重发）不可能把它唤醒，
+            // 唯一有效的动作是复场重建（RATS 探活也证实卡已不在 IDLE）。
+            // 所以第一次 NO_RESPONSE 就直接转重建，把 15.6s 压到 1.85s。
+            // 注意：传输层内部那 1 次重发仍然保留，所以这里"第 1 次"实际already 试过 2 帧。
+            if (len == ISODEP_RC_NO_RESPONSE && attempt + 1 >= 1) {
                 session_broken = true;
                 break;
             }
@@ -474,7 +496,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 // 【断点续传】不再 pkt_index/ram_off 归零。
                 // 实测单次会话续航上限只有 16~30 包（56 包总量），整幅重传在数学上
                 // 就不可能成功——这正是"频繁通信失步"的真正含义：必败，而非随机失败。
-                printf("[NFC Recover] 免断场复场，会话原地重建\n");
+                printf("[NFC Recover] 免断场复场，会话原地重建（本会话续航 %d 包）\n",
+                       pkt_index - session_pkt_start);
+                session_pkt_start = pkt_index;
                 resume_rewind_to_block_start(&pkt_index, &ram_off);
                 printf("[NFC Recover] 从第 %d/%d 分包续传\n", pkt_index + 1, s_packet_count);
                 continue;
@@ -501,7 +525,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 vTaskDelay(pdMS_TO_TICKS(1500));
                 continue;
             }
-            printf("[NFC Recover] 会话已重建\n");
+            printf("[NFC Recover] 会话已重建（本会话续航 %d 包）\n", pkt_index - session_pkt_start);
+            session_pkt_start = pkt_index;
             resume_rewind_to_block_start(&pkt_index, &ram_off);
             printf("[NFC Recover] 从第 %d/%d 分包断点续传（不再整幅重来）\n",
                    pkt_index + 1, s_packet_count);
@@ -545,10 +570,18 @@ static void nfc_refresh_worker_task(void *pvParameters)
     }
 
     if (!fatal) {
-        printf("[EPD TIMING] D3 传图完成：%d 包，应答 avg=%lums max=%lums，块间充电间隙 %dms\n",
-               s_packet_count,
+        uint32_t stage4_ms = (uint32_t)((esp_timer_get_time() - t_stage4) / 1000);
+        printf("[EPD TIMING] D3 传图完成：%d 包，总耗时 %lums (%.1fs)，应答 avg=%lums max=%lums，"
+               "块间充电间隙 %dms，会话重建 %d 次\n",
+               s_packet_count, (unsigned long)stage4_ms, stage4_ms / 1000.0f,
                (unsigned long)(pkt_ms_cnt ? (uint32_t)(pkt_ms_sum / pkt_ms_cnt) : 0),
-               (unsigned long)pkt_ms_max, EPD_D3_BLOCK_GAP_MS);
+               (unsigned long)pkt_ms_max, EPD_D3_BLOCK_GAP_MS, recoveries);
+        printf("[EPD TIMING] 时间构成估算：充电等待 %lums，通信应答 %lums，其余(重建/重试) %lums\n",
+               (unsigned long)((uint64_t)s_packet_count * EPD_D3_BLOCK_GAP_MS),
+               (unsigned long)pkt_ms_sum,
+               (unsigned long)(stage4_ms > (uint32_t)((uint64_t)s_packet_count * EPD_D3_BLOCK_GAP_MS + pkt_ms_sum)
+                                  ? (stage4_ms - (uint32_t)((uint64_t)s_packet_count * EPD_D3_BLOCK_GAP_MS + pkt_ms_sum))
+                                  : 0));
         fflush(stdout);
     }
 
