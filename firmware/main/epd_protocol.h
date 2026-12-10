@@ -125,6 +125,17 @@ extern "C" {
 // 这段时间任何 I-block（包括 DE）都可能被它判为"主机在插队"。给 4 倍预充时长。
 #define EPD_POST_D4_CARRIER_MS 8000
 
+// 【2026-12-11 05:2x】D4 应答"本地解调失败"时的观察模式。
+// 现场形态：D4 发出后 RX 位确实置上了，但 PN5180 报 RX_PROTOCOL_ERROR 且收到字节数 0
+// （rx_status=0x00052000），即屏幕回了东西、我们一个字节都没解出来。
+// 此时"D4 到底成没成"是【未知】，不是失败。用短档观察 DE 就能把未知变成已知：
+//   DE 01 -> 00 = 刷新真的走完
+//   DE 恒为 01 = D4 没被受理
+//   DE 全程无应答 = 屏幕 D4 后掉电复位（硬伤）
+// 载波只需覆盖预充即可，不必给 4 倍；观察 60 秒也足够判定，不必耗 5 分钟。
+#define EPD_D4_UNKNOWN_CARRIER_MS        3000
+#define EPD_D4_UNKNOWN_OBSERVE_SECONDS   60
+
 typedef struct {
     uint8_t block;
     uint8_t subpacket;
@@ -159,7 +170,8 @@ typedef void (*epd_escort_cb_t)(int current_sec, int total_sec, uint16_t agc, bo
 bool epd_read_identity(epd_panel_info_t *info);
 bool epd_authenticate(void);
 bool epd_transfer_packets(const epd_packet_t *packets, int count);
-// D4 只发一次。返回：1=9000 已确认启动, 2=已被受理(WTX/6986)待 DE 确认, 0=失败
+// D4 只发一次。返回：1=9000 已确认启动, 2=已被受理(WTX/6986)待 DE 确认,
+// 3=未收到可解析应答(结果未知，禁判死，必须由 DE 反推), 0=屏幕明确拒绝
 int epd_trigger_refresh(uint16_t power_ms, bool official_check);
 bool epd_query_de(uint8_t *status);      // DE 忙状态查询：true=响应有效, status 1=忙 0=空闲
 // 带超时的 DE 查询：块间"就绪门控"用短超时（400ms），避免屏幕忙不应答时白等 1.5s×N 次

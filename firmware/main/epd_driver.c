@@ -234,10 +234,22 @@ int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
                    pn5180_get_agc());
             return 2;
         }
-        printf("[EPD Driver] D4 no answer (rc=%d, saw_wtx=0, AGC=%u). No resend: "
-               "a second D4 while the panel is precharging violates ISO14443-4.\n",
+        // 【2026-12-11 05:2x 关键语义修正：0 -> 3】
+        // 以前这里 return 0（=失败），上层立刻判"触发刷新指令响应失败"并结束整个任务。
+        // 但 monitor_test11.txt 证明这个"无应答"并不是屏幕没收到：
+        //   RX frame discarded: protocol_err=1 integrity_err=0 len=0 rx_status=0x00052000
+        // PN5180 的 RX 位置置上了（说明屏幕确实回了波形），只是解调被判协议错、
+        // 一个字节都没收进来就被丢弃。也就是说【我们不知道 D4 成没成】，
+        // 而不是【D4 失败了】。把"不知道"当成"失败"直接退出，等于把唯一可能成功的
+        // 一轮亲手掐死 —— 而且这已经是第十几次了。
+        // 参考实现（epd_writer.py）之所以能在 D4 上 require_success，是因为它用 PN532
+        // 前端，同样的物理场景下能正常解调；换成 PN5180 就收不到。这不是协议问题。
+        // 新语义：3 = 未收到可解析应答（结果未知），必须由上层用 DE 反推，
+        // 绝不能直接判死。真正的"拒绝"（6985/6982）仍然是 0。
+        printf("[EPD Driver] D4 no parsable answer (rc=%d, saw_wtx=0, AGC=%u) -> UNKNOWN, "
+               "must verify via DE. No resend (protocol violation).\n",
                len, pn5180_get_agc());
-        return 0;
+        return 3;
     }
 
     uint16_t sw = ((uint16_t)resp[len - 2] << 8) | resp[len - 1];
