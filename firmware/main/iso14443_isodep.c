@@ -154,13 +154,14 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
         int chunk_retries = 0;
         int rack_retries = 0;
         int spi_fail_count = 0;                // 本地发送失败次数（与空中失步分开统计）
-        // 主动重同步（A0 随机失步恢复；A1 不超时故不进入）
-        int resync_count = 0;                  // 已翻转块号试探的次数
         uint8_t base_block = s_block_number;   // 本 APDU 初始块号
-        // 次数压到很小：失步后与其在这里空转（旧版 10×4s = 40s 的"卡死"假象），
-        // 不如尽快返回 ISODEP_RC_NO_RESPONSE，让上层重建会话后整包重传。
-        const int max_chunk_retries = 3;
-        const int max_resync = 1;              // 最多"翻过去"一次
+        // 【重要】这里绝不能再翻转块号。
+        // 2026-12-11 现场实测（monitor_log5/6）：每次 active-resync 翻块号后，屏幕下一次应答
+        // 必定是 6986。屏幕的块号序列始终是对的，丢的是【它回来的应答】，翻块号反而把
+        // "一次可恢复的丢帧"变成"确定的序列错误"，并连带清掉整幅已传数据。
+        // 正确做法：保持块号不变，用长时间纯载波重发同帧，让屏幕有时间充电并重新应答。
+        const int max_chunk_retries = 6;       // 3 -> 6：无源屏回血后往往能补上应答
+        const int retry_gap_ms = 120;          // 20 -> 120：期间射频场保持开启 = 纯载波回血
         // 本地 SPI 失败允许比空中重传多试几次：这类失败不消耗屏幕侧状态，纯属本地重试。
         const int max_spi_fail_retries = 6;
 
@@ -170,8 +171,7 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
 
             // ===== SPI/本地发送失败（rx_len < 0）与"屏幕无应答"必须严格区分 =====
             // rx_len<0 表示帧压根没上过天线（PN5180 写失败、SPI 事务被拒等），
-            // 屏幕侧状态完全没变，此时翻转块号是纯破坏性动作——实测会把屏推进 6986。
-            // 因此这里只做"同块号原样重发"，且不消耗失步重同步配额。
+            // 屏幕侧状态完全没变，此时任何块号动作都是破坏性的。
             if (rx_len < 0) {
                 spi_fail_count++;
                 printf("[ISODEP-DIAG] local tx fail retry=%d/%d tx_len=%d blk=%d (frame NOT sent, keep block number)\n",
@@ -188,40 +188,28 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
 
             if (rx_len == 0) {
                 chunk_retries++;
-                // 诊断：屏幕收到了载波但没有给出可解析的应答
+                // 诊断：屏幕收到了载波但没有给出可解析的应答。
+                // irq 里 RX 位置位却 len=0 = 屏幕回了但被判为无效帧（CRC/增益问题）；
+                // 完全没有 RX 位 = 屏幕没回（储能不足或内部忙）。
                 if (chunk_retries == 1 || chunk_retries == max_chunk_retries) {
                     uint32_t irq_diag = 0;
                     bool irq_ok = pn5180_read_register(REG_IRQ_STATUS, &irq_diag);
-                    printf("[ISODEP-DIAG] no response retry=%d irq_ok=%d irq=0x%08lx agc=%u pcb=0x%02x tx_len=%d more=%d blk=%d\n",
-                           chunk_retries,
+                    printf("[ISODEP-DIAG] no response retry=%d/%d irq_ok=%d irq=0x%08lx agc=%u pcb=0x%02x tx_len=%d more=%d blk=%d\n",
+                           chunk_retries, max_chunk_retries,
                            irq_ok, (unsigned long)irq_diag,
                            pn5180_get_agc(), pcb, (int)tx_len, more ? 1 : 0,
                            s_block_number);
                 }
                 if (chunk_retries > max_chunk_retries) {
-                    if (resync_count >= max_resync) {
-                        s_block_number = base_block;  // 恢复，避免污染下一个 APDU
-                        return ISODEP_RC_NO_RESPONSE;
-                    }
-                    // ===== 主动重同步探测 =====
-                    // 同块号已重发 max_chunk_retries 次仍无应答，说明屏幕可能已失步
-                    // （收下该帧但应答丢失 → 屏幕期望另一块号 → 一直重发同块号被丢）。
-                    // 只翻转【一次】，若仍无应答就交给上层重建会话，绝不持续用错块号。
-                    resync_count++;
-                    s_block_number ^= 1;
-                    chunk_retries = 0;
-                    memcpy(tx_frame, orig_tx_frame, orig_tx_len);
-                    tx_frame[0] = (0x02 | (s_block_number & 0x01)) | (orig_tx_frame[0] & 0x10);
-                    tx_len = orig_tx_len;
-                    printf("[ISODEP-DIAG] active-resync %d/%d: toggle blk=%d (base=%d)\n",
-                           resync_count, max_resync, s_block_number, base_block);
-                    vTaskDelay(pdMS_TO_TICKS(20));
-                    continue;
+                    // 块号原样保留：屏幕若只是漏答，会话仍然有效，上层可直接重发同一包。
+                    s_block_number = base_block;
+                    return ISODEP_RC_NO_RESPONSE;
                 }
-                // 标准 ISO-DEP 超时重传：先重发【相同块号】的 I-block。
+                // 标准 ISO-DEP 超时重传：重发【同一块号】的 I-block。
+                // 间隔 120ms 期间射频场持续开启（不关场、不调制），等价于给无源屏纯载波回血。
                 memcpy(tx_frame, orig_tx_frame, orig_tx_len);
                 tx_len = orig_tx_len;
-                vTaskDelay(pdMS_TO_TICKS(20));
+                vTaskDelay(pdMS_TO_TICKS(retry_gap_ms));
                 continue;
             }
 

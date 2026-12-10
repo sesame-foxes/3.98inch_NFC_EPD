@@ -128,9 +128,15 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 /* ----------------- NFC 会话管理（寻卡 / RATS / 身份 / PIN / 失步重建） ----------------- */
 // 单包应答超时：正常应答只有数十毫秒，绝不能用 4s/6s 去"死等"——
 // 旧逻辑一个包卡住就是 10 次 × 4s = 40s，用户看到的就是"卡死不刷新"。
-#define EPD_PKT_TIMEOUT_MS        1200
-#define EPD_PKT_TIMEOUT_LAST_MS   2000
-#define EPD_PKT_ATTEMPTS          3
+// 800ms 足够判断"这一帧有没有应答"，再长只是在浪费时间。
+#define EPD_PKT_TIMEOUT_MS        800
+#define EPD_PKT_TIMEOUT_LAST_MS   1500
+// 包级重试：传输层内部已做 6 次同块号重发（间隔 120ms 纯载波），这里再给 4 轮，
+// 只有"屏幕明确回报状态字错误"才会提前 break 去重建会话。
+#define EPD_PKT_ATTEMPTS          4
+#define EPD_PKT_RETRY_GAP_MS      150
+// 块首包（sub=0）重试间隔：紧跟块末包提交后的屏幕忙窗口，给足解压/写缓存时间
+#define EPD_PKT_BLOCKHEAD_RETRY_GAP_MS 600
 #define EPD_MAX_SESSION_RECOVER   6
 #define EPD_RECOVER_POLL_TRIES    20
 
@@ -318,7 +324,12 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 session_broken = true;
                 break;
             }
-            vTaskDelay(pdMS_TO_TICKS(50));
+            // 纯丢帧/本地发送失败：屏幕状态没变，先给足纯载波回血时间再重发同一包，
+            // 不要动会话（重建会话会清掉已传进度、被迫整幅重来，代价远大于多等几百毫秒）。
+            // 块首包（sub=0）额外加倍：它紧跟在"屏幕解压/写帧缓存"之后，属于已知的忙窗口。
+            uint32_t gap = (pkt_ptr[6] == 0) ? EPD_PKT_BLOCKHEAD_RETRY_GAP_MS
+                                             : EPD_PKT_RETRY_GAP_MS;
+            vTaskDelay(pdMS_TO_TICKS(gap));
         }
 
         if (!pkt_success) {
