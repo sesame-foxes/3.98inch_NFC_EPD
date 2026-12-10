@@ -224,9 +224,19 @@ int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
     }
 
     if (len < 2) {
-        printf("[EPD Driver] D4 no answer (rc=%d, saw_wtx=%d, AGC=%u). No resend: "
+        // 【2026-12-11 05:0x】WTX 之后静默不再等于"失败"。
+        // monitor_test9.txt：S(WTX) 应答后给足 10000ms 满窗口、载波全程保持，
+        // 屏幕一帧都没再发（AGC 195~199 几乎不动 = 没有大电流动作 = 没在预充）。
+        // WTX 至少证明 D4 在链路层被接收，所以这里如实报"受理但没拿到最终状态字"，
+        // 由上层用 DE 探活判定；是否真的起刷，交给 DE 的 BUSY 证据，不能凭静默定罪。
+        if (isodep_last_saw_wtx()) {
+            printf("[EPD Driver] D4 got S(WTX) but no final SW in window (AGC=%u) -> report ACCEPTED, verify via DE.\n",
+                   pn5180_get_agc());
+            return 2;
+        }
+        printf("[EPD Driver] D4 no answer (rc=%d, saw_wtx=0, AGC=%u). No resend: "
                "a second D4 while the panel is precharging violates ISO14443-4.\n",
-               len, isodep_last_saw_wtx() ? 1 : 0, pn5180_get_agc());
+               len, pn5180_get_agc());
         return 0;
     }
 
@@ -288,10 +298,18 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
     uint32_t silent_ms = 0;      // 累计"连续无应答"的时长（有应答即清零）
     int idle_streak = 0;
     int last_sec = -1;
+    // AGC 波动范围：这是判断"屏幕到底有没有在抽电"的物理层证据。
+    // 高压泵预充/刷新要拉几十 mA，天线负载会变，AGC 不该纹丝不动；
+    // 反过来，AGC 全程平稳说明屏幕只是躺在场上，没执行任何大电流动作。
+    uint16_t agc_min = 0xFFFF, agc_max = 0;
     s_refresh_busy_seen = false;
 
     while (elapsed < total_ms) {
         uint16_t agc = pn5180_get_agc();
+        if (agc > 0) {
+            if (agc < agc_min) agc_min = agc;
+            if (agc > agc_max) agc_max = agc;
+        }
         int sec = (int)(elapsed / 1000u);
         if (cb && sec != last_sec) {
             cb(sec, hold_seconds, agc, true);
@@ -333,6 +351,10 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
             if (silent_ms >= EPD_DE_SILENCE_MAX_MS) {
                 printf("\n[EPD Driver] DE silent for %lums (>%dms): NFC session dead during refresh.\n",
                        (unsigned long)silent_ms, EPD_DE_SILENCE_MAX_MS);
+                printf("[EPD Driver] AGC during silent window: min=%u max=%u span=%u "
+                       "(span<8 => panel drew no extra current, refresh never started)\n",
+                       (unsigned)agc_min, (unsigned)agc_max,
+                       (unsigned)((agc_max >= agc_min) ? (agc_max - agc_min) : 0));
                 return false;
             }
         }
@@ -344,6 +366,9 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
     // 等满 90 秒仍未形成"忙→空闲"：如实上报，不伪报成功。
     printf("\n[EPD Driver] Refresh wait timed out after %ds (busy_seen=%s, idle_streak=%d)\n",
            hold_seconds, s_refresh_busy_seen ? "yes" : "no", idle_streak);
+    printf("[EPD Driver] AGC over whole wait: min=%u max=%u span=%u\n",
+           (unsigned)agc_min, (unsigned)agc_max,
+           (unsigned)((agc_max >= agc_min) ? (agc_max - agc_min) : 0));
     return true;
 }
 

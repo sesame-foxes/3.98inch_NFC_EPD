@@ -549,36 +549,62 @@ static void nfc_refresh_worker_task(void *pvParameters)
     }
 
     // Stage 4.5: 纯载波回血
-    // 【2026-12-11 03:4x】5000 -> 2000ms。参考实现对这块屏 pre_refresh_wait 默认是 0，
-    // 也就是说"D4 之前长时间静默保场"并不是它成功的前提。这里留 2 秒只是为了在
-    // 传图收尾后让储能稍作回补，不再靠拉长它来赌高压泵能起来。
-    printf("\n[Stage 4.5] 点阵传输完成，纯载波回血 (2000ms)...\n");
-    snprintf(s_status_msg, sizeof(s_status_msg), "数据传输完成，为高压升压泵蓄能 (2000ms)...");
+    // 【2026-12-11 03:4x】曾从 5000 砍到 2000，理由是参考实现 pre_refresh_wait=0。
+    // 【2026-12-11 05:0x 回滚并加倍到 8000】那条理由不成立：参考实现面对的是耦合良好的屏，
+    // 而 A0 是弱耦合。test9 的证据（D4 后 10s 零帧 + AGC 不动 + 随后能重新寻卡）
+    // 指向"预充一起振就欠压复位"，此时唯一能改的就是起振前的储能水位。
+    // 若这一轮给足 8 秒仍然在 D4 后复位，下一步不是继续加时间，而是降低 D4 的
+    // power 字节（分多次小功率触发），因为储能上限是物理约束，时间加不出来。
+    printf("\n[Stage 4.5] 点阵传输完成，纯载波回血 (%dms)...\n", EPD_PRE_D4_CARRIER_MS);
+    snprintf(s_status_msg, sizeof(s_status_msg),
+             "数据传输完成，为高压升压泵蓄能 (%dms)...", EPD_PRE_D4_CARRIER_MS);
     s_progress_percent = 82;
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    vTaskDelay(pdMS_TO_TICKS(EPD_PRE_D4_CARRIER_MS));
 
-    // Stage 5: Trigger Refresh (D4) —— 只发一次
+    // Stage 4.8: D4 之前的 DE 探活（新增 · 2026-12-11 05:0x）
+    // 这是判断"Stage 6 用 DE 判定刷新"是否成立的唯一前提，之前从未验证过。
+    //   a) 这里能回 IDLE，而 D4 之后零应答  -> D4 把链路打死了（不是屏幕没收到）
+    //   b) 这里就零应答                      -> DE 在刷新前不可用，Stage 6 的判据从根上不成立
+    // 两种情况对应完全不同的修法，所以必须留下这条读数。
+    printf("\n[Stage 4.8] D4 前置探活：DE 查询 3 次（确认刷新启动前链路是否活着）...\n");
+    for (int i = 0; i < 3; i++) {
+        uint8_t st = 0xFF;
+        if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
+            printf("[EPD PRE-DE] %d/3: answered, status=%02X (%s) AGC=%u\n",
+                   i + 1, st, (st == 0x01) ? "BUSY" : "IDLE", pn5180_get_agc());
+        } else {
+            printf("[EPD PRE-DE] %d/3: no answer (AGC=%u)\n", i + 1, pn5180_get_agc());
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    // Stage 5: Trigger Refresh (D4) —— 单次发送，但先给足能量
     //
-    // 【2026-12-11 03:4x 结论性重写】上一版按 power 6000/3000/1500 逐档重试，
-    // 三档的失败形态【一字不差】：D4 发出 -> 屏幕回 S(WTX)（收下了、正在预充）
-    // -> 我们回完 WTX 应答后收到一帧被判无效丢弃 -> 之后彻底静默。
-    // 同一个形态重复三次，说明瓶颈不是 power 值，而是"重复发 D4"这个动作本身。
-    // ISO14443-4 里 S(WTX) 之后屏幕正在执行该命令，此时再灌一条新 D4 属协议违规，
-    // 屏幕要么当新命令、要么直接丢链路 —— 于是第一批之后的尝试全部无应答。
+    // 【2026-12-11 05:0x 结论】test9 已经把 D4 的失败形态钉死：
+    //   D4 发出 -> 屏幕回 S(WTX)（链路层收下了）-> 之后 10 秒满窗口零帧，
+    //   且 AGC 195~199 几乎不动 —— 没有大电流动作，预充根本没启动。
+    // 而后续 Recover 又能重新寻卡成功，说明屏幕在 D4 之后是【掉电复位】了：
+    // 高压泵一启动就把储能抽干 -> 3.3V 母线塌陷 -> MCU 复位 -> 射频消失 -> 静默。
+    // 这同时解释了"画面不变"：复位那一瞬间帧缓存的 105KB 全丢，刷新从未开始。
     //
-    // 现在完全对齐参考实现：D4 只 exchange 一次，判据交给 DE 轮询（Stage 6）。
-    //   rc=1 屏幕回了 9000           -> 已确认启动
-    //   rc=2 屏幕回了 S(WTX)/6986    -> 已受理，刷新是否真的发生由 DE 判定
-    //   rc=0 无应答/明确拒绝         -> 真失败
+    // 所以问题不是 D4 的参数（2000ms/fast 来自能刷成功的参考实现），
+    // 而是【D4 之前的储能不够撑起预充】。Stage 4.5 只回血 2 秒，
+    // 对弱耦合的 A0 屏远远不够。这里把回血拉到 EPD_PRE_D4_CARRIER_MS，
+    // 让屏幕在高压泵起振那一刻是满的。
+    //
+    // 另外：WTX 之后即使拿到最终状态字，也不能凭静默定罪（见 epd_trigger_refresh），
+    // DE 才是"有没有真的在刷"的判据。
     printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4: Precharge=%dms, 单次发送)...\n",
            EPD_D4_POWER_MS);
     snprintf(s_status_msg, sizeof(s_status_msg),
              "正在触发高压电泳刷新 (D4 预充 %d ms)...", EPD_D4_POWER_MS);
     s_progress_percent = 85;
     int d4_rc = epd_trigger_refresh(EPD_D4_POWER_MS, false);
+    printf("[EPD D4] rc=%d (1=9000 confirmed, 2=accepted/pending DE, 0=no answer) AGC=%u\n",
+           d4_rc, pn5180_get_agc());
     if (d4_rc == 0) {
-        printf("[ERROR] 触发刷新指令响应失败（屏幕对 D4 无任何应答）！\n");
-        snprintf(s_status_msg, sizeof(s_status_msg), "触发刷新指令响应失败！");
+        printf("[ERROR] 触发刷新指令响应失败（D4 连 WTX 都没有，屏幕没收到这条命令）！\n");
+        snprintf(s_status_msg, sizeof(s_status_msg), "触发刷新指令响应失败（屏幕未收到 D4）！");
         s_refresh_error = true;
         s_refresh_busy = false;
         pn5180_rf_field_off();
@@ -588,7 +614,7 @@ static void nfc_refresh_worker_task(void *pvParameters)
     if (d4_rc == 1) {
         printf("[EPD D4] 屏幕回 9000，刷新已确认启动。\n");
     } else {
-        printf("[EPD D4] 屏幕以 S(WTX)/忙状态受理了 D4，等待 DE 给出最终结果（不重发 D4）。\n");
+        printf("[EPD D4] 屏幕以 S(WTX) 受理了 D4（未回最终状态字），转 DE 判定是否真的起刷。\n");
     }
 
     // Stage 6: DE 闭环轮询等待刷新完成（对齐权威实现，不再"纯载波静默护航"）
