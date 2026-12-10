@@ -144,7 +144,8 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 #define EPD_PKT_BLOCKHEAD_RETRY_GAP_MS 300
 // DE 探活成功（屏幕只是忙）时允许额外重发的次数：这条路径不重建会话，代价极低
 #define EPD_PKT_ALIVE_RETRIES     6
-#define EPD_MAX_SESSION_RECOVER   6
+// 6 -> 8：允许"自适应块间隙 400→800→1200"这三级收敛各失败一次还有余量
+#define EPD_MAX_SESSION_RECOVER   8
 #define EPD_RECOVER_POLL_TRIES    20
 
 static bool nfc_poll_card(uint8_t *uid, uint8_t *sak, int max_polls)
@@ -215,9 +216,12 @@ static bool nfc_session_recover(epd_panel_info_t *info, int idx)
         printf("[NFC Recover] 重新寻卡失败：屏幕可能已离开天线。\n");
         return false;
     }
-    printf("  [Recover] 重新识别成功 UID %02X %02X %02X %02X (AGC=%u)，纯载波预充 800ms...\n",
+    printf("  [Recover] 重新识别成功 UID %02X %02X %02X %02X (AGC=%u)，纯载波预充 2000ms...\n",
            uid[0], uid[1], uid[2], uid[3], pn5180_get_agc());
-    vTaskDelay(pdMS_TO_TICKS(800));
+    // 800 -> 2000ms：若失步根因是欠压自复位，卡内电容此刻一定是空的。
+    // 800ms 只够重新建立会话，不足以让它扛住下一轮连续写入，于是很快再次 brownout
+    // （monitor_log8 实测失败点 33 -> 24 -> 7 递减，就是"越救越虚"的表现）。
+    vTaskDelay(pdMS_TO_TICKS(2000));
 
     return nfc_session_open(info);
 }
@@ -302,6 +306,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
     uint32_t pkt_ms_max = 0;
     uint64_t pkt_ms_sum = 0;
     uint32_t pkt_ms_cnt = 0;
+    // 块间隙自适应：每次检测到"欠压自复位"，就把间隙翻倍重来一次。
+    // 依据 monitor_log9：每次重连都只能再传 15~20 包（约 3s）就再次复位，
+    // 说明这是固定能量预算被耗尽，而不是随机丢帧。与其反复烧写试参数，
+    // 不如让固件自己按实测收敛：400 → 800 → 1200ms 封顶。
+    uint32_t block_gap_ms = EPD_D3_BLOCK_GAP_MS;
 
     while (pkt_index < s_packet_count) {
         if (ram_off + 7 > s_total_wire_bytes) {
@@ -392,6 +401,41 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 break;
             }
             recoveries++;
+
+            // ===== 先判"卡是欠压自复位，还是真的丢场" =====
+            // 直接发 RATS、不断场复场：
+            //   卡若已因 brownout 自行复位 -> 退回 IDLE，会立刻回 ATS（探活成功）；
+            //   卡若仍处在 ACTIVE 会话中 -> RATS 不会应答（需要完整重建）。
+            // monitor_log9 实测：失败包首发后屏幕沉默 5s，重发只回一个坏帧，
+            // 而随后 RATS/D1/PIN 立刻成功 —— 强烈指向 brownout 自复位。
+            if (!session_broken) {
+                uint8_t ats_probe[32];
+                int ats_probe_len = 0;
+                if (isodep_rats(ats_probe, &ats_probe_len)) {
+                    printf("\n[EPD PROBE] 直接 RATS 成功 (ATS len=%d) -> 屏幕是欠压自复位(brownout)，非射频丢失\n",
+                           ats_probe_len);
+                    // 实测到 brownout 就把块间隙翻倍：每块多留一倍充电时间，
+                    // 直接针对"15~20 包就耗尽"这个固定能量预算。
+                    if (block_gap_ms < 1200) {
+                        uint32_t ng = block_gap_ms * 2;
+                        if (ng > 1200) ng = 1200;
+                        printf("[EPD ADAPT] 块间隙自适应 %lums -> %lums（补偿卡内储能不足）\n",
+                               (unsigned long)block_gap_ms, (unsigned long)ng);
+                        block_gap_ms = ng;
+                    }
+                    if (epd_read_identity(&info) && epd_authenticate()) {
+                        printf("[NFC Recover] 免断场复场，会话原地重建，从第 1/%d 分包重发\n", s_packet_count);
+                        pkt_index = 0;
+                        ram_off = 0;
+                        s_progress_percent = 45;
+                        continue;
+                    }
+                    printf("[NFC Recover] RATS 通了但 D1/PIN 失败，回退到完整重建\n");
+                } else {
+                    printf("\n[EPD PROBE] 直接 RATS 无应答 -> 卡不在 IDLE 状态，走完整断场复场\n");
+                }
+            }
+
             snprintf(s_status_msg, sizeof(s_status_msg),
                      "分包 %d 通信失步(%s)，正在重建 NFC 会话 (%d/%d)...",
                      pkt_index + 1, session_broken ? "屏幕回报状态错误" : "应答丢失",
@@ -426,7 +470,7 @@ static void nfc_refresh_worker_task(void *pvParameters)
         }
 
         if (is_last_in_block) {
-            vTaskDelay(pdMS_TO_TICKS(EPD_D3_BLOCK_GAP_MS));
+            vTaskDelay(pdMS_TO_TICKS(block_gap_ms));
         } else {
             vTaskDelay(pdMS_TO_TICKS(EPD_D3_SUBPACKET_GAP_MS));
         }
