@@ -116,13 +116,10 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
     int pct = 86 + (current_sec * 12) / (total_sec > 0 ? total_sec : EPD_ESCORT_HOLD_SECONDS);
     if (pct > 98) pct = 98;
     s_progress_percent = pct;
-    if (!settling) {
-        snprintf(s_status_msg, sizeof(s_status_msg),
-                 "纯正弦波高压电泳无扰护航: %d/%d 秒 (AGC=%u)...", current_sec, total_sec, agc);
-    } else {
-        snprintf(s_status_msg, sizeof(s_status_msg),
-                 "微胶囊电泳定型收尾确认中: %d/%d 秒 (AGC=%u)...", current_sec, total_sec, agc);
-    }
+    // 刷新阶段改为持续 DE 轮询，已没有"纯载波静默"子阶段，两种文案合并为一条。
+    snprintf(s_status_msg, sizeof(s_status_msg),
+             "高压刷新中，正在轮询屏幕忙状态确认完成: %d/%d 秒 (AGC=%u)...",
+             current_sec, total_sec, agc);
 }
 
 /* ----------------- NFC 会话管理（寻卡 / RATS / 身份 / PIN / 失步重建） ----------------- */
@@ -422,11 +419,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
                        pn5180_get_agc());
             }
 
-            // 只要在传图途中失步，就按"能量不足"处理：块间隙翻倍（1000→2000ms 封顶）。
+            // 只要在传图途中失步，就按"能量不足"处理：块间隙翻倍（2000→4000ms 封顶）。
             // 不再把它放在 RATS 成功分支里——那条路径在 DE 先失败时根本走不到。
-            if (block_gap_ms < 2000) {
+            if (block_gap_ms < 4000) {
                 uint32_t ng = block_gap_ms * 2;
-                if (ng > 2000) ng = 2000;
+                if (ng > 4000) ng = 4000;
                 printf("[EPD ADAPT] 块间隙自适应 %lums -> %lums（补偿卡内储能不足）\n",
                        (unsigned long)block_gap_ms, (unsigned long)ng);
                 block_gap_ms = ng;
@@ -524,34 +521,41 @@ static void nfc_refresh_worker_task(void *pvParameters)
         return;
     }
 
-    // Stage 6: Electrophoretic Escort
-    printf("\n[Stage 6/6] 正在执行 %d 秒高压电泳满血护航 (0~%ds 纯正弦波零调制，零查询)...\n",
-           EPD_ESCORT_HOLD_SECONDS, EPD_ESCORT_HOLD_SECONDS);
-    snprintf(s_status_msg, sizeof(s_status_msg), "正在进行纯正弦波高压电泳无扰护航 (微胶囊电泳迁移中)...");
+    // Stage 6: DE 闭环轮询等待刷新完成（对齐权威实现，不再"纯载波静默护航"）
+    printf("\n[Stage 6/6] 正在轮询 DE 忙状态，等待高压电泳刷新完成 (最长 %d 秒，300ms 一次)...\n",
+           EPD_ESCORT_HOLD_SECONDS);
+    snprintf(s_status_msg, sizeof(s_status_msg), "高压电泳刷新中，正在轮询屏幕忙状态确认完成...");
     s_progress_percent = 86;
 
-    epd_hold_and_keepalive_cb(EPD_ESCORT_HOLD_SECONDS, on_escort_progress);
+    bool escort_ok = epd_hold_and_keepalive_cb(EPD_ESCORT_HOLD_SECONDS, on_escort_progress);
 
     // Stage 6.5: DE 闭环确认
-    // 权威口径：屏幕报告"忙"→ 连续空闲才算真正刷完；只靠固定时长护航是无法确认的
-    // （这正是"偶尔流程走完但画面没变"却查不出来的原因）。
-    snprintf(s_status_msg, sizeof(s_status_msg), "高压护航结束，正在读取屏幕忙状态确认刷新完成...");
+    // 【关键修正】busy_seen 必须继承 Stage 6 轮询期间的观察结果。
+    // 之前这里从 0 重新计数，导致护航里明明确认过"忙→空闲"，6.5 却因为"没看到忙"
+    // 而报未确认 —— 这正是"A1 明明刷出来了但日志/网页总说未确认"的由来。
+    snprintf(s_status_msg, sizeof(s_status_msg), "正在汇总屏幕忙状态，确认刷新是否真正完成...");
     s_progress_percent = 98;
     bool refresh_confirmed = false;
-    int busy_seen = 0;
-    for (int i = 0; i < 10; i++) {
-        uint8_t st = 0xFF;
-        if (epd_query_de(&st)) {
-            printf("[EPD Driver] DE status %d/10: %s\n", i + 1, st == 0x01 ? "BUSY (still refreshing)" : "IDLE");
-            if (st == 0x01) busy_seen++;
-            if (st == 0x00 && busy_seen > 0) {
-                refresh_confirmed = true;
-                break;
+    int busy_seen = epd_refresh_was_busy() ? 1 : 0;
+    if (escort_ok && busy_seen > 0) {
+        refresh_confirmed = true;
+        printf("[EPD Driver] Refresh confirmed during DE polling (BUSY -> idle x%d).\n",
+               EPD_ESCORT_IDLE_CONFIRM);
+    } else {
+        for (int i = 0; i < 10; i++) {
+            uint8_t st = 0xFF;
+            if (epd_query_de(&st)) {
+                printf("[EPD Driver] DE status %d/10: %s\n", i + 1, st == 0x01 ? "BUSY (still refreshing)" : "IDLE");
+                if (st == 0x01) busy_seen++;
+                if (st == 0x00 && busy_seen > 0) {
+                    refresh_confirmed = true;
+                    break;
+                }
+            } else {
+                printf("[EPD Driver] DE status %d/10: no valid answer\n", i + 1);
             }
-        } else {
-            printf("[EPD Driver] DE status %d/10: no valid answer\n", i + 1);
+            vTaskDelay(pdMS_TO_TICKS(1500));
         }
-        vTaskDelay(pdMS_TO_TICKS(1500));
     }
     if (refresh_confirmed) {
         printf("[EPD Driver] Refresh confirmed by DE: busy -> idle.\n");

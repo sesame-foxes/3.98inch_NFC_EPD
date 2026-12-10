@@ -18,11 +18,16 @@ extern "C" {
 // 设每块屏幕写入耗能相当于 E_w 秒采集量、采集功率 P_h，按"净亏空累计到储能上限即复位"守恒：
 //   16·(E_w − 0.15·P_h) = 23·(E_w − 0.40·P_h)  =>  E_w ≈ 0.97·P_h
 // 即【每个块需要约 1 秒纯载波才刚好收回写入耗能】。低于此阈值卡内储能持续净流出，
-// 传到固定包数必然 brownout；高于此阈值则可一直充上去。
-// 因此起始间隙直接取阈值以上的 1000ms，失步时再自适应翻倍到 2000ms。
-// 正常包应答实测只需 55ms，所以这 1 秒几乎全是给卡充电，不是等它处理。
+// 传到固定包数必然失步；高于此阈值则可一直充上去。
+// 正常包应答实测只需 55ms，所以这几秒几乎全是给卡充电，不是等它处理。
+//
+// 【2026-12-11 03:0x 第三次实测修正】monitor_log11 在 2000ms 间隙下一路跑到 30/56
+// （前 30 包零 WARN，最后是被串口重连复位打断，属外部干扰而非卡片问题），
+// 而 1000ms 时只能到 19/56 —— 说明 1000ms 仍在阈值附近、1000 与 2000 之间跨越了临界点。
+// 因此基线直接取实测有效的 2000ms，失步时再自适应翻倍到 4000ms。
+// 代价：56 包 × (55ms 应答 + 2000ms 充电) ≈ 115 秒。先保证能刷上，再谈提速。
 #define EPD_D3_SUBPACKET_GAP_MS 12
-#define EPD_D3_BLOCK_GAP_MS     1000
+#define EPD_D3_BLOCK_GAP_MS     2000
 
 // 【已废弃】周期性 500ms 纯载波回血：
 // 实测 A0 屏在第 32 包回血后立刻 rx_len=0(TIMEOUT) 且块号停摆（AGC 正常，非欠压），
@@ -36,9 +41,20 @@ extern "C" {
 // 否则刷新会中途掉电、画面不动。
 #define EPD_D4_POWER_MS 6000
 
-// D4 之后的高压电泳护航时长（纯载波零调制，保护升压泵不被 ASK 切波打垮）
-#define EPD_ESCORT_HOLD_SECONDS          30
-#define EPD_ESCORT_PURE_CARRIER_SECONDS  30
+// D4 之后的刷新等待时长与方式。
+//
+// 【2026-12-11 03:1x 对齐权威实现，推翻"纯载波静默护航"】
+// 对照 eink-qpoll-flash 的 PanelProtocol.write()：D4 之后它【立刻开始持续发 CMD_DE】，
+// 间隔 pollMs（0~500ms，默认量级 300ms），最长等 90 秒，判据是
+//   「曾观察到 BUSY，且随后连续 3 次 IDLE」才算真正刷完。
+// 本工程此前自创的"纯载波静默 30 秒、零查询"没有任何依据，且屏幕在静默窗口里
+// 等不到主机指令时可能根本不起刷——这正是"A1 能刷、A0 刷不动"最合理的解释方向。
+// 因此纯载波阶段彻底取消（=0），改为全程 DE 闭环轮询。
+// 注意：屏幕刷新期间 DE 是必须应答的，权威实现对该查询用 requireOk 语义。
+#define EPD_ESCORT_HOLD_SECONDS          90   // 权威上限 90s；真正刷完会提前返回
+#define EPD_ESCORT_PURE_CARRIER_SECONDS  0    // 已废弃：不再静默等，改为持续 DE 轮询
+#define EPD_ESCORT_POLL_MS               300  // DE 轮询间隔（权威 pollMs 范围 0~500）
+#define EPD_ESCORT_IDLE_CONFIRM          3    // 连续 N 次 IDLE 才认定完成
 
 typedef struct {
     uint8_t block;
@@ -64,6 +80,9 @@ bool epd_authenticate(void);
 bool epd_transfer_packets(const epd_packet_t *packets, int count);
 bool epd_trigger_refresh(uint16_t power_ms, bool official_check);
 bool epd_query_de(uint8_t *status);      // DE 忙状态查询：true=响应有效, status 1=忙 0=空闲
+// 本次流程中是否曾观察到屏幕报告 BUSY（由护航/DE 轮询期间记录）。
+// 上层用它判断"忙→空闲"这个转换是否真的发生过，避免重复从零计数导致误判未确认。
+bool epd_refresh_was_busy(void);
 bool epd_hold_and_keepalive(int hold_seconds);
 bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb);
 void epd_safe_shutdown(void);

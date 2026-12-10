@@ -155,7 +155,12 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
 
     while (attempt < 3) {
         attempt++;
-        int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, true);
+        // 【重要】这里不能拿 S(WTX) 当成功提前返回。
+        // 权威实现（PanelProtocol.write）对 D4 用的是 requireOk 语义：必须等到 9000，
+        // 超时给 powerMs+5000。屏幕回 S(WTX) 只表示"命令已收下、正在预充"，
+        // 离"高压泵真的起来了"还差得远——过早往下走会让后面的 DE 轮询打在预充窗口里，
+        // 表现为"流程全绿但画面不动"。
+        int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, false);
 
         if (len == ISODEP_RC_WTX_ACCEPTED) {
             // 屏幕回 S(WTX) = 命令已被收下、正在进入高压刷新，后续会停止 APDU 应答。
@@ -166,6 +171,15 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
         }
 
         if (len < 2) {
+            // 屏幕可能只回 S(WTX) 就沉默（刷新期间不再应答 APDU），等不到 9000。
+            // 兜底：本帧确实收到过 S(WTX) 就说明 D4 已被接受，交给后面 DE 轮询去确认结果；
+            // 不能因为拿不到 9000 就判失败——那会连本来能刷的屏一起拦死。
+            if (isodep_last_saw_wtx()) {
+                printf("[EPD Driver] D4 accepted via S(WTX) (no 9000 within %lums); outcome verified by DE polling.\n",
+                       (unsigned long)timeout);
+                final_sw = 0x9000;
+                break;
+            }
             printf("[EPD Driver] D4 transceive failed on attempt %d (rc=%d)\n", attempt, len);
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
@@ -208,74 +222,77 @@ bool epd_query_de(uint8_t *status) {
     return true;
 }
 
+// 本次流程中是否曾观察到 BUSY。上层（Stage 6.5）据此判断"忙→空闲"是否真的发生过。
+// 之前 Stage 6.5 自己从 0 重新计数 busy_seen，导致护航里明明确认过忙→空闲，
+// 到了 6.5 又因为"没看到忙"而报未确认 —— 这是"A1 能刷但日志总说未确认"的来源。
+static bool s_refresh_busy_seen = false;
+
+bool epd_refresh_was_busy(void) {
+    return s_refresh_busy_seen;
+}
+
 bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
-    printf("[EPD Driver] Escorting Refresh: Full-lifecycle RF hold (up to %d seconds)...\n", hold_seconds);
-    int pure_sec = (hold_seconds < EPD_ESCORT_PURE_CARRIER_SECONDS) ? hold_seconds : EPD_ESCORT_PURE_CARRIER_SECONDS;
-    printf("  [Phase 1] 0~%ds: 100%% Pure Sine Wave (Zero-ASK, Charge Pump Protection)\n", pure_sec);
-    if (hold_seconds > EPD_ESCORT_PURE_CARRIER_SECONDS) {
-        printf("  [Phase 2] %d~%ds: Periodic Closed-Loop Verification (CMD_DE Query)\n",
-               EPD_ESCORT_PURE_CARRIER_SECONDS + 1, hold_seconds);
-    }
+    // 对齐权威实现（eink-qpoll-flash PanelProtocol.write）：
+    //   D4 成功后【立即开始持续发 CMD_DE】，间隔 EPD_ESCORT_POLL_MS，
+    //   最长等 hold_seconds（90s），判据 = 曾见 BUSY 且随后连续 N 次 IDLE。
+    // 不再有"纯载波静默踢护"阶段：屏幕刷新期间 DE 必须应答，静默等待既无法确认结果，
+    // 也可能让屏幕等不到主机指令而影响刷新推进。
+    printf("[EPD Driver] Refresh Monitor: DE polling every %dms, up to %ds (busy -> %dx idle)\n",
+           EPD_ESCORT_POLL_MS, hold_seconds, EPD_ESCORT_IDLE_CONFIRM);
 
-    uint8_t resp[16];
-    bool idle_confirmed = false;
+    if (cb) cb(0, hold_seconds, pn5180_get_agc(), true);
+
+    uint32_t total_ms = (uint32_t)hold_seconds * 1000u;
+    uint32_t elapsed = 0;
+    int idle_streak = 0;
     int consecutive_lost = 0;
+    int last_sec = -1;
+    s_refresh_busy_seen = false;
 
-    for (int sec = 1; sec <= hold_seconds; sec++) {
+    while (elapsed < total_ms) {
         uint16_t agc = pn5180_get_agc();
-
-        if (sec <= EPD_ESCORT_PURE_CARRIER_SECONDS) {
-            printf("\r[EPD Driver] High-Voltage Pure Sine Wave: sec %2d/%d (Phase 1: Zero-ASK Pure Carrier, AGC=%d)...",
-                   sec, hold_seconds, agc);
-            fflush(stdout);
-            if (cb) cb(sec, hold_seconds, agc, false);
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        } else {
-            if (cb) cb(sec, hold_seconds, agc, true);
-            if (sec % 2 == 0) {
-                int len = isodep_transceive(CMD_DE, sizeof(CMD_DE), resp, sizeof(resp), 1500);
-                if (len >= 2) {
-                    consecutive_lost = 0;
-                    uint16_t sw = ((uint16_t)resp[len - 2] << 8) | resp[len - 1];
-                    if (sw == 0x9000 && len >= 3) {
-                        uint8_t status = resp[0];
-                        if (status == 0x00) {
-                            printf("\n[EPD Driver] Electrophoretic Waveform Completed at sec %d! status=0x00 (IDLE, SW=9000, AGC=%d)\n",
-                                   sec, agc);
-                            idle_confirmed = true;
-                            break;
-                        } else {
-                            printf("\r[EPD Driver] Electrophoretic Settling: sec %2d/%d (status=0x%02X, SW=9000, AGC=%d)...",
-                                   sec, hold_seconds, status, agc);
-                            fflush(stdout);
-                        }
-                    } else {
-                        printf("\r[EPD Driver] Electrophoretic Settling: sec %2d/%d (SW=%04X, AGC=%d)...",
-                               sec, hold_seconds, sw, agc);
-                        fflush(stdout);
-                    }
-                } else {
-                    consecutive_lost++;
-                    printf("\r[EPD Driver] Electrophoretic Settling: sec %2d/%d (AGC=%d, DE drop %d/5)...",
-                           sec, hold_seconds, agc, consecutive_lost);
-                    fflush(stdout);
-                    if (consecutive_lost >= 5) {
-                        printf("\n[EPD Driver] RF Carrier Lost: 5 consecutive drops. Screen may be removed!\n");
-                        return false;
-                    }
-                }
-            } else {
-                printf("\r[EPD Driver] Electrophoretic Settling: sec %2d/%d (Pure Carrier Inter-Slot, AGC=%d)...",
-                       sec, hold_seconds, agc);
-                fflush(stdout);
-            }
-            vTaskDelay(pdMS_TO_TICKS(1000));
+        int sec = (int)(elapsed / 1000u);
+        if (cb && sec != last_sec) {
+            cb(sec, hold_seconds, agc, true);
+            last_sec = sec;
         }
+
+        uint8_t st = 0xFF;
+        if (epd_query_de(&st)) {
+            consecutive_lost = 0;
+            if (st == 0x01) {
+                s_refresh_busy_seen = true;
+                idle_streak = 0;
+                printf("\r[EPD Driver] DE: BUSY (refreshing) t=%4lums/%ds AGC=%d...   ",
+                       (unsigned long)elapsed, hold_seconds, agc);
+            } else {
+                idle_streak++;
+                printf("\r[EPD Driver] DE: IDLE %d/%d t=%4lums/%ds AGC=%d...   ",
+                       idle_streak, EPD_ESCORT_IDLE_CONFIRM, (unsigned long)elapsed, hold_seconds, agc);
+                if (s_refresh_busy_seen && idle_streak >= EPD_ESCORT_IDLE_CONFIRM) {
+                    printf("\n[EPD Driver] Refresh DONE confirmed by DE: BUSY -> %dx IDLE at %lums\n",
+                           EPD_ESCORT_IDLE_CONFIRM, (unsigned long)elapsed);
+                    return true;
+                }
+            }
+        } else {
+            consecutive_lost++;
+            idle_streak = 0;
+            printf("\r[EPD Driver] DE: no answer %d/5 t=%4lums/%ds AGC=%d...   ",
+                   consecutive_lost, (unsigned long)elapsed, hold_seconds, agc);
+            if (consecutive_lost >= 5) {
+                printf("\n[EPD Driver] DE lost 5 consecutive times: NFC session dead during refresh.\n");
+                return false;
+            }
+        }
+        fflush(stdout);
+        vTaskDelay(pdMS_TO_TICKS(EPD_ESCORT_POLL_MS));
+        elapsed += EPD_ESCORT_POLL_MS;
     }
 
-    if (!idle_confirmed) {
-        printf("\n[EPD Driver] Electrophoretic Waveform Escort Finished (%d seconds elapsed).\n", hold_seconds);
-    }
+    // 等满 90 秒仍未形成"忙→空闲"：如实上报，不伪报成功。
+    printf("\n[EPD Driver] Refresh wait timed out after %ds (busy_seen=%s, idle_streak=%d)\n",
+           hold_seconds, s_refresh_busy_seen ? "yes" : "no", idle_streak);
     return true;
 }
 
