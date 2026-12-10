@@ -238,22 +238,33 @@ def pack_codes(codes: np.ndarray, width: int = WIDTH, height: int = HEIGHT) -> b
 
 def map_panel_type(raw_bytes: bytes, panel_type: str = "A0") -> bytes:
     """
-    A0 / A1 屏幕物理行列转置映射:
-    A0: 第一半映射到偶数行, 第二半反向映射到奇数行
-    A1: 直通无映射
+    A0 / A1 屏幕物理行列映射。
+
+    【2026-12-11 07:3x 公式修正，必须与 tools/epd_studio.html 的 mapPanelType 一致】
+    旧公式（out[2k]=in[k] / out[2*WIDTH-1-2row]=in[row]）与 pack_codes（块 n <- 第 WIDTH-1-n 列）
+    叠加后，物理列的真实来源是"两半互换 + 各自保留顺序"，即现场看到的
+    "字形镜像且左右对调"。
+
+    正确关系：物理列 p 显示数据列 p，反解得
+        物理偶位 2k        <- 输入块 (WIDTH-1-2k)
+        物理奇位 (WIDTH-1-2k) <- 输入块 2k
+    验证脚本：tools/verify_mapping.py（旧公式 50%、新公式 100%）。
     """
     if panel_type.upper() == "A1":
         return raw_bytes
-    
-    rows = WIDTH
-    stride = HEIGHT // 4
+
+    blocks = WIDTH                 # 552 个列块
+    stride = HEIGHT // 4           # 每块 192 字节
     out = bytearray(len(raw_bytes))
 
-    for row in range(rows):
-        target = 2 * row if row < rows // 2 else 2 * rows - 1 - 2 * row
-        src_offset = row * stride
-        dst_offset = target * stride
-        out[dst_offset:dst_offset + stride] = raw_bytes[src_offset:src_offset + stride]
+    for k in range(blocks // 2):
+        src = (blocks - 1 - 2 * k) * stride
+        dst = (2 * k) * stride
+        out[dst:dst + stride] = raw_bytes[src:src + stride]
+
+        src = (2 * k) * stride
+        dst = (blocks - 1 - 2 * k) * stride
+        out[dst:dst + stride] = raw_bytes[src:src + stride]
 
     return bytes(out)
 
