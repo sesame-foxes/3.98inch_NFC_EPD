@@ -1041,7 +1041,22 @@ function mapCanvasToPhysicalCodes(canvasCodes, srot, W, H) {
         cx = X;
         cy = Y;
       }
-      finalCodes[Y * 552 + X] = canvasCodes[cy * W + cx];
+      // 【2026-12-11 07:2x 水平镜像修正】实测 A0 档刷出"图形完整但左右反了"
+      // （用户之前刷方块看不出方向，因为方块水平翻转后不变）。
+      //
+      // 分层理清：这件事【不能】怪 packCodes（列从右到左、行从下到上，MSB 优先），
+      // 那一段与 D4U packHuaweiCodes / qpoll pack_codes 逐字节一致，是对的；
+      // 也【不能】怪 mapPanelType('A0')（列块两场重排），A0 正是它把"压成半幅"
+      // 修成了完整画面，方向性证明它是对的。
+      // 反的是这里：画布坐标 cx 的取向与硬件实际扫描的列序相反。
+      //
+      // 所以只在【源坐标】上镜像（W-1-cx），而不是去反转 finalCodes 的 X：
+      //   - 源坐标镜像 => 等价于"把画布先左右翻一下再走原流程"，
+      //     mapPanelType 看到的块序仍是物理列序，A0 重排不会被二次打乱；
+      //   - 若改成 finalCodes[Y*552 + (551-X)]，块序本身翻转，A0 的
+      //     "前一半->偶位 / 后一半倒序->奇位" 会作用在镜像后的索引上，
+      //     结果是"镜像 + 奇偶重排错位"，比现在更糟。
+      finalCodes[Y * 552 + X] = canvasCodes[cy * W + (W - 1 - cx)];
     }
   }
   return finalCodes;
