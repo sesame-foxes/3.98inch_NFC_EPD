@@ -155,13 +155,11 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
         int rack_retries = 0;
         int spi_fail_count = 0;                // 本地发送失败次数（与空中失步分开统计）
         uint8_t base_block = s_block_number;   // 本 APDU 初始块号
-        // 【重要】这里绝不能再翻转块号。
-        // 2026-12-11 现场实测（monitor_log5/6）：每次 active-resync 翻块号后，屏幕下一次应答
-        // 必定是 6986。屏幕的块号序列始终是对的，丢的是【它回来的应答】，翻块号反而把
-        // "一次可恢复的丢帧"变成"确定的序列错误"，并连带清掉整幅已传数据。
-        // 正确做法：保持块号不变，用长时间纯载波重发同帧，让屏幕有时间充电并重新应答。
-        const int max_chunk_retries = 6;       // 3 -> 6：无源屏回血后往往能补上应答
-        const int retry_gap_ms = 120;          // 20 -> 120：期间射频场保持开启 = 纯载波回血
+        // 次数收到 3：2026-12-11 实测（monitor_log7）失败时全是"连 5 字节尾帧都无应答"，
+        // 且 irq 里没有 RX 位——屏幕已经复位，ISO-DEP 会话失效，重发多少次都没用。
+        // 每次重发要 800ms 超时 + 120ms 回血，6 次空转 5.5s，只会让屏幕更晚被重新激活。
+        const int max_chunk_retries = 3;
+        const int retry_gap_ms = 120;          // 期间射频场保持开启 = 纯载波回血
         // 本地 SPI 失败允许比空中重传多试几次：这类失败不消耗屏幕侧状态，纯属本地重试。
         const int max_spi_fail_retries = 6;
 

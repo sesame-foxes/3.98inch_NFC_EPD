@@ -215,7 +215,14 @@ static bool nfc_session_recover(epd_panel_info_t *info, int idx)
     return nfc_session_open(info);
 }
 
-/* ----------------- NFC 物理电泳单次刷屏后台任务 (纯 RAM 内存零拷贝直传) ----------------- */
+/* ----------------- NFC 物理电泳单次刷屏后台任务 (纯 RAM 内存零拷贝直传) -----------------
+ * 任务优先级用 22（不是 5）：
+ * ESP32-C3 是单核，WiFi 协议栈任务 prio=23，HTTP/DNS 任务 prio=5。
+ * 刷屏期间手机一直连着 SoftAP，会周期性请求 /generate_204 做联网检测；
+ * 只要 HTTP 任务抢到 CPU，PN5180 的 NSS 低电平窗口就会被拉长，命令帧边界错乱，
+ * 表现为 RX frame discarded（rx_status 高位报错、长度 0）→ 屏幕复位 → 整幅重传。
+ * 22 低于 WiFi（保证 beacon/连接不丢），但远高于 HTTP/DNS，杜绝探测请求插进 SPI 时序。
+ */
 static void nfc_refresh_worker_task(void *pvParameters)
 {
     if (!pn5180_hal_is_ready()) {
@@ -324,9 +331,18 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 session_broken = true;
                 break;
             }
-            // 纯丢帧/本地发送失败：屏幕状态没变，先给足纯载波回血时间再重发同一包，
-            // 不要动会话（重建会话会清掉已传进度、被迫整幅重来，代价远大于多等几百毫秒）。
-            // 块首包（sub=0）额外加倍：它紧跟在"屏幕解压/写帧缓存"之后，属于已知的忙窗口。
+
+            // 传输层已经用同一块号重发 3 次仍无任何应答：屏幕侧的 ISO-DEP 会话已经死了
+            // （monitor_log7 实测：连 5 字节尾帧都不回，irq 里没有 RX 位，而重建会话时
+            // RATS/D1/PIN 立刻成功）。此时再在这里重试只是把 4×2.8s 白白烧在空转上，
+            // 而且越拖屏幕越可能再次复位重启。直接交给会话重建。
+            if (len == ISODEP_RC_NO_RESPONSE) {
+                session_broken = true;
+                break;
+            }
+
+            // 其余情况（本地发送失败 / 收到无法识别帧）：屏幕状态没变，给纯载波回血后重发。
+            // 块首包（sub=0）额外给足时间：它紧跟在上一块提交之后。
             uint32_t gap = (pkt_ptr[6] == 0) ? EPD_PKT_BLOCKHEAD_RETRY_GAP_MS
                                              : EPD_PKT_RETRY_GAP_MS;
             vTaskDelay(pdMS_TO_TICKS(gap));
@@ -573,7 +589,7 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     snprintf(s_status_msg, sizeof(s_status_msg), "已接收 %d 个分包 (RAM 内存直传)，准备刷屏...", pkt_count);
 
     // 3. 启动异步电泳护航任务
-    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 5, NULL);
+    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 22, NULL);
 
     char resp_buf[128];
     snprintf(resp_buf, sizeof(resp_buf),
@@ -621,7 +637,7 @@ bool wifi_portal_start_ram_refresh(int total_len)
     s_progress_percent = 20;
     snprintf(s_status_msg, sizeof(s_status_msg), "已接收 %d 个分包 (RAM 内存直传)，准备刷屏...", pkt_count);
 
-    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 5, NULL);
+    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 22, NULL);
     return true;
 }
 
@@ -641,7 +657,7 @@ bool wifi_portal_trigger_ram_refresh(void)
     s_progress_percent = 20;
     snprintf(s_status_msg, sizeof(s_status_msg), "正在重新触发 RAM 图像刷新 (%d 分包)...", s_packet_count);
 
-    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 5, NULL);
+    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 22, NULL);
     return true;
 }
 

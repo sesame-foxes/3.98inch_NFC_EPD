@@ -49,16 +49,15 @@ bool pn5180_command(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len
         }
     }
 
-    if (!wait_busy_level(1, PN5180_BUSY_TIMEOUT_MS)) {
-        gpio_set_level(PIN_PN5180_NSS, 1);
-        return false;
-    }
-
+    // NSS 上升沿才是 PN5180 执行命令的触发点，BUSY 随之拉高再回落。
+    // 旧实现是在 NSS 【仍为低电平】时等 BUSY=1：一旦被高优先级任务（WiFi prio=23）抢占，
+    // NSS 会长时间保持低电平，PN5180 可能把线上噪声当成后续命令字节，整帧被判无效
+    // —— 这正是现场 RX frame discarded（长度 0 + 高位错误）的直接来源。
+    // 改为：先释放 NSS，再只等 BUSY 回落（不检测瞬态高电平，避免处理过快时漏判）。
     gpio_set_level(PIN_PN5180_NSS, 1);
-    esp_rom_delay_us(1000);
+    esp_rom_delay_us(10);
 
     if (!wait_busy_level(0, PN5180_BUSY_TIMEOUT_MS)) {
-        gpio_set_level(PIN_PN5180_NSS, 1);
         return false;
     }
 
@@ -82,13 +81,9 @@ bool pn5180_command(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len
             return false;
         }
 
-        if (!wait_busy_level(1, PN5180_BUSY_TIMEOUT_MS)) {
-            gpio_set_level(PIN_PN5180_NSS, 1);
-            return false;
-        }
-
+        // 同上：读完数据先释放 NSS，再等 BUSY 回落
         gpio_set_level(PIN_PN5180_NSS, 1);
-        esp_rom_delay_us(1000);
+        esp_rom_delay_us(10);
 
         if (!wait_busy_level(0, PN5180_BUSY_TIMEOUT_MS)) {
             return false;

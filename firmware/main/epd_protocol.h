@@ -12,12 +12,12 @@ extern "C" {
 // D3 pacing: 权威实现（qpoll-lite / eink-qpoll-flash PanelProtocol.java）在分包之间
 // 只依赖屏幕自己的 ISO-DEP 应答做节流，不插长暂停。这里保留毫秒级间隔用于无源屏储能。
 //
-// 【块间隙必须给足】2026-12-11 现场统计（monitor_log5/6 共 11 次失败）：
-// 其中 10 次都发生在 sub=0，也就是"上一块刚提交、屏幕正在解压/写帧缓存"的窗口里。
-// 块末包 60ms 后就发下一块首包，必然撞上屏幕忙不应答的区间。
-// 60 -> 400ms：7~8 个块共多花约 2.7s，换来块首包不再丢应答。
-#define EPD_D3_SUBPACKET_GAP_MS 25
-#define EPD_D3_BLOCK_GAP_MS     400
+// 【块间隙】2026-12-11 现场统计（monitor_log5/6 共 11 次失败）：10 次发生在 sub=0，
+// 即"上一块刚提交、屏幕正在解压/写帧缓存"的窗口。但把间隙从 60 拉到 400ms 后
+// （monitor_log7）失败点仍落在 sub=0，说明那不是"忙"而是"复位"，纯等待无效且白白
+// 拉长总传输时间（无源屏撑不住长会话）。回调到 150ms：够屏幕处理，又不拖时间。
+#define EPD_D3_SUBPACKET_GAP_MS 12
+#define EPD_D3_BLOCK_GAP_MS     150
 
 // 【已废弃】周期性 500ms 纯载波回血：
 // 实测 A0 屏在第 32 包回血后立刻 rx_len=0(TIMEOUT) 且块号停摆（AGC 正常，非欠压），
