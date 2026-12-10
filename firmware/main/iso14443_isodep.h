@@ -12,6 +12,7 @@ extern "C" {
 #define ISODEP_RC_WTX_OVERFLOW  (-2)    // S(WTX) 次数超限
 #define ISODEP_RC_RACK_OVERFLOW (-3)    // R(ACK) 重传次数超限
 #define ISODEP_RC_BAD_FRAME     (-4)    // 收到无法识别的帧
+#define ISODEP_RC_LOCAL_TX_FAIL (-5)    // 本地发送失败：帧没上过天线，屏幕状态未变，会话仍可信
 #define ISODEP_RC_WTX_ACCEPTED  (-100)  // 专用：收到 S(WTX) 即视为命令已被接受（长耗时命令用）
 
 // ISO 14443-3A & ISO-DEP (14443-4) API

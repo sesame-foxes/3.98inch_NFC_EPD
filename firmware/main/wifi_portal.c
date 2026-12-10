@@ -157,7 +157,18 @@ static bool nfc_session_open(epd_panel_info_t *info)
 {
     uint8_t ats[32];
     int ats_len = 0;
-    if (!isodep_rats(ats, &ats_len)) {
+
+    // RATS 重试：屏幕掉电重启完成瞬间常常漏接第一帧 RATS，
+    // 单次失败就判定"屏已离开天线"过于武断，给 3 次机会。
+    bool rats_ok = false;
+    for (int i = 0; i < 3 && !rats_ok; i++) {
+        if (i > 0) {
+            printf("[NFC Session] RATS 无应答，重试 %d/3...\n", i + 1);
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        rats_ok = isodep_rats(ats, &ats_len);
+    }
+    if (!rats_ok) {
         printf("[NFC Session] RATS 握手失败！\n");
         return false;
     }

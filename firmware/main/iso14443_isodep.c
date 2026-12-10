@@ -101,10 +101,13 @@ bool isodep_rats(uint8_t *ats, int *ats_len) {
     // ATS 诊断：TL, T0(FSCI 在高 4 位)... 不同批次屏 FSC 可能不同，
     // FSC 小于我们单帧长度时会出现"能寻卡、能认证、传几个包就丢应答"，必须先看清。
     if (len >= 2) {
-        static const uint16_t fsc_tab[] = { 16, 24, 32, 40, 48, 64, 96, 128, 256, 512, 768, 1024, 1536, 2048 };
+        // ISO 14443-4: FSC = 16 * 2^FSCI（FSCI 合法值 0..8，对应 16B..4096B）。
+        // 注意别和 PCD 侧的 FSDI 混淆：本端 RATS 声明 FSDI=8 → FSD=256B，是接收上限；
+        // PICC 的 FSCI 是它的接收上限，只要 >= 我们的单帧 254B 就不会因超长被丢。
         int fsci = (buf[1] >> 4) & 0x0F;
-        int fsc = (fsci < 14) ? fsc_tab[fsci] : 0;
-        printf("[ISODEP] ATS len=%d FSCI=%d (FSC=%dB) :", len, fsci, fsc);
+        int fsc = (fsci <= 8) ? (16 << fsci) : 0;
+        printf("[ISODEP] ATS len=%d FSCI=%d (FSC=%dB, 本端 FSD=256B, 单帧=%dB) :",
+               len, fsci, fsc, MAX_TX_INF + 1);
         for (int i = 0; i < len && i < 16; i++) printf(" %02X", buf[i]);
         printf("\n");
     }
@@ -150,6 +153,7 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
         bool chunk_done = false;
         int chunk_retries = 0;
         int rack_retries = 0;
+        int spi_fail_count = 0;                // 本地发送失败次数（与空中失步分开统计）
         // 主动重同步（A0 随机失步恢复；A1 不超时故不进入）
         int resync_count = 0;                  // 已翻转块号试探的次数
         uint8_t base_block = s_block_number;   // 本 APDU 初始块号
@@ -157,19 +161,39 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
         // 不如尽快返回 ISODEP_RC_NO_RESPONSE，让上层重建会话后整包重传。
         const int max_chunk_retries = 3;
         const int max_resync = 1;              // 最多"翻过去"一次
+        // 本地 SPI 失败允许比空中重传多试几次：这类失败不消耗屏幕侧状态，纯属本地重试。
+        const int max_spi_fail_retries = 6;
 
         while (!chunk_done) {
             uint8_t rx_frame[264];
             int rx_len = pn5180_transceive_rf(tx_frame, tx_len, rx_frame, sizeof(rx_frame), timeout_ms);
-            if (rx_len <= 0) {
+
+            // ===== SPI/本地发送失败（rx_len < 0）与"屏幕无应答"必须严格区分 =====
+            // rx_len<0 表示帧压根没上过天线（PN5180 写失败、SPI 事务被拒等），
+            // 屏幕侧状态完全没变，此时翻转块号是纯破坏性动作——实测会把屏推进 6986。
+            // 因此这里只做"同块号原样重发"，且不消耗失步重同步配额。
+            if (rx_len < 0) {
+                spi_fail_count++;
+                printf("[ISODEP-DIAG] local tx fail retry=%d/%d tx_len=%d blk=%d (frame NOT sent, keep block number)\n",
+                       spi_fail_count, max_spi_fail_retries, (int)tx_len, s_block_number);
+                if (spi_fail_count > max_spi_fail_retries) {
+                    s_block_number = base_block;
+                    return ISODEP_RC_LOCAL_TX_FAIL;
+                }
+                memcpy(tx_frame, orig_tx_frame, orig_tx_len);
+                tx_len = orig_tx_len;
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+
+            if (rx_len == 0) {
                 chunk_retries++;
-                // 诊断：区分 PN5180 SPI 失败(-1) 与屏幕无应答超时(0)
+                // 诊断：屏幕收到了载波但没有给出可解析的应答
                 if (chunk_retries == 1 || chunk_retries == max_chunk_retries) {
                     uint32_t irq_diag = 0;
                     bool irq_ok = pn5180_read_register(REG_IRQ_STATUS, &irq_diag);
-                    printf("[ISODEP-DIAG] fail retry=%d rx_len=%d(%s) irq_ok=%d irq=0x%08lx agc=%u pcb=0x%02x tx_len=%d more=%d blk=%d\n",
-                           chunk_retries, rx_len,
-                           rx_len < 0 ? "SPI_FAIL" : "TIMEOUT",
+                    printf("[ISODEP-DIAG] no response retry=%d irq_ok=%d irq=0x%08lx agc=%u pcb=0x%02x tx_len=%d more=%d blk=%d\n",
+                           chunk_retries,
                            irq_ok, (unsigned long)irq_diag,
                            pn5180_get_agc(), pcb, (int)tx_len, more ? 1 : 0,
                            s_block_number);

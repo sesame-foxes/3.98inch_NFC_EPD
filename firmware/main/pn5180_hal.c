@@ -9,6 +9,10 @@
 static spi_device_handle_t s_spi_dev = NULL;
 static bool s_hal_ready = false;
 
+// PN5180 单次 SPI 帧上限：SEND_DATA(1) + valid_bits(1) + 最多 258 字节载荷 = 260，
+// 与芯片 FIFO 深度一致。任何超过此值的长度都会在 SPI 层被截断或越界。
+#define PN5180_MAX_SPI_FRAME 260
+
 static bool wait_busy_level(int level, uint32_t timeout_ms) {
     int64_t start = esp_timer_get_time();
     int64_t timeout_us = (int64_t)timeout_ms * 1000;
@@ -21,20 +25,28 @@ static bool wait_busy_level(int level, uint32_t timeout_ms) {
     return true;
 }
 
-bool pn5180_command(const uint8_t *tx, uint8_t tx_len, uint8_t *rx, uint8_t rx_len) {
+bool pn5180_command(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len) {
+    // 防御：长度必须为 size_t（uint8_t 会让 256 截断成 0，SPI 事务被 IDF 拒绝）
+    if (tx_len > PN5180_MAX_SPI_FRAME || rx_len > PN5180_MAX_SPI_FRAME) return false;
+    if (tx == NULL && tx_len > 0) return false;
+
     if (!wait_busy_level(0, PN5180_BUSY_TIMEOUT_MS)) return false;
 
     gpio_set_level(PIN_PN5180_NSS, 0);
     esp_rom_delay_us(2000);
 
-    spi_transaction_t t1;
-    memset(&t1, 0, sizeof(t1));
-    t1.length = tx_len * 8;
-    t1.tx_buffer = tx;
-    esp_err_t ret = spi_device_polling_transmit(s_spi_dev, &t1);
-    if (ret != ESP_OK) {
-        gpio_set_level(PIN_PN5180_NSS, 1);
-        return false;
+    // 只有真正有数据要发时才构造 MOSI 事务：length==0 且 tx_buffer!=NULL 是非法组合。
+    if (tx_len > 0) {
+        spi_transaction_t t1;
+        memset(&t1, 0, sizeof(t1));
+        t1.length = tx_len * 8;
+        t1.tx_buffer = tx;
+        esp_err_t ret = spi_device_polling_transmit(s_spi_dev, &t1);
+        if (ret != ESP_OK) {
+            gpio_set_level(PIN_PN5180_NSS, 1);
+            printf("[PN5180] SPI TX failed: ret=%d tx_len=%u\n", (int)ret, (unsigned)tx_len);
+            return false;
+        }
     }
 
     if (!wait_busy_level(1, PN5180_BUSY_TIMEOUT_MS)) {
@@ -54,7 +66,8 @@ bool pn5180_command(const uint8_t *tx, uint8_t tx_len, uint8_t *rx, uint8_t rx_l
         gpio_set_level(PIN_PN5180_NSS, 0);
         esp_rom_delay_us(2000);
 
-        uint8_t dummy_tx[rx_len];
+        // 固定缓冲替代 VLA：rx_len 最大 260，VLA 在 4KB 级任务栈上容易踩栈边界
+        static uint8_t dummy_tx[PN5180_MAX_SPI_FRAME];
         memset(dummy_tx, 0xFF, rx_len);
 
         spi_transaction_t t2;
@@ -62,9 +75,10 @@ bool pn5180_command(const uint8_t *tx, uint8_t tx_len, uint8_t *rx, uint8_t rx_l
         t2.length = rx_len * 8;
         t2.tx_buffer = dummy_tx;
         t2.rx_buffer = rx;
-        ret = spi_device_polling_transmit(s_spi_dev, &t2);
-        if (ret != ESP_OK) {
+        esp_err_t ret2 = spi_device_polling_transmit(s_spi_dev, &t2);
+        if (ret2 != ESP_OK) {
             gpio_set_level(PIN_PN5180_NSS, 1);
+            printf("[PN5180] SPI RX failed: ret=%d rx_len=%u\n", (int)ret2, (unsigned)rx_len);
             return false;
         }
 
@@ -155,7 +169,9 @@ uint16_t pn5180_get_agc(void) {
 }
 
 bool pn5180_send_data(const uint8_t *data, size_t len, uint8_t valid_bits) {
-    if (len > 260) return false;
+    // 必须按"命令头 2 字节 + 载荷"整体判断上限，否则 len=254 时 buffer=256 会溢出 FIFO 容量，
+    // 且旧代码把 len+2 写进 uint8_t 参数会截断成 0。
+    if (len == 0 || len + 2 > PN5180_MAX_SPI_FRAME) return false;
     uint8_t buffer[len + 2];
     buffer[0] = CMD_SEND_DATA;
     buffer[1] = valid_bits;
@@ -213,6 +229,9 @@ int pn5180_transceive_rf(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t r
         return 0;
     }
     if (len > rx_max_len) len = rx_max_len;
+    // RX_STATUS 的 LEN 字段最大 511，必须夹到 PN5180 FIFO 实际容量，否则 pn5180_command
+    // 的边界检查会直接拒绝，反而把"帧太长"误报成"SPI 失败(-1)"。
+    if (len > PN5180_MAX_SPI_FRAME) len = PN5180_MAX_SPI_FRAME;
 
     if (!pn5180_read_data(len, rx)) {
         return -1;

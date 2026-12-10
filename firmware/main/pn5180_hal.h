@@ -58,7 +58,12 @@ extern "C" {
 // Core HAL API
 bool pn5180_hal_init(void);
 bool pn5180_hal_is_ready(void);
-bool pn5180_command(const uint8_t *tx, uint8_t tx_len, uint8_t *rx, uint8_t rx_len);
+// 注意：tx_len/rx_len 必须是 size_t，不能用 uint8_t。
+// PN5180 的 SEND_DATA 帧是 2 字节头 + 最多 258 字节载荷，长度会达到 256；
+// 若参数声明成 uint8_t，256 会被截断为 0，导致 t1.length==0 但 tx_buffer 非 NULL，
+// ESP-IDF 会判 "tx_buffer should be NULL ... to skip MOSI phase" 并拒绝发送——
+// 表现为 D3 分包（254+2=256）必然 SPI_FAIL，日志里 irq 只有 IDLE 没有 TX 位。
+bool pn5180_command(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len);
 bool pn5180_read_register(uint8_t reg, uint32_t *val);
 bool pn5180_write_register(uint8_t reg, uint32_t val);
 bool pn5180_write_register_or(uint8_t reg, uint32_t mask);
