@@ -604,56 +604,55 @@ static void nfc_refresh_worker_task(void *pvParameters)
     snprintf(s_status_msg, sizeof(s_status_msg),
              "数据传输完成，为高压升压泵蓄能 (%dms)...", EPD_PRE_D4_CARRIER_MS);
     s_progress_percent = 82;
-    vTaskDelay(pdMS_TO_TICKS(EPD_PRE_D4_CARRIER_MS));
-
-    // Stage 4.8: D4 之前的 DE 探活（新增 · 2026-12-11 05:0x）
-    // 这是判断"Stage 6 用 DE 判定刷新"是否成立的唯一前提，之前从未验证过。
-    //   a) 这里能回 IDLE，而 D4 之后零应答  -> D4 把链路打死了（不是屏幕没收到）
-    //   b) 这里就零应答                      -> DE 在刷新前不可用，Stage 6 的判据从根上不成立
-    // 两种情况对应完全不同的修法，所以必须留下这条读数。
-    printf("\n[Stage 4.8] D4 前置探活：DE 查询 3 次（确认刷新启动前链路是否活着）...\n");
-    int pre_de_busy = 0, pre_de_idle = 0, pre_de_none = 0;
-    for (int i = 0; i < 3; i++) {
-        uint8_t st = 0xFF;
-        if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
-            printf("[EPD PRE-DE] %d/3: answered, status=%02X (%s) AGC=%u\n",
-                   i + 1, st, (st == 0x01) ? "BUSY" : "IDLE", pn5180_get_agc());
-            if (st == 0x01) pre_de_busy++; else pre_de_idle++;
-        } else {
-            printf("[EPD PRE-DE] %d/3: no answer (AGC=%u)\n", i + 1, pn5180_get_agc());
-            pre_de_none++;
+    // 【2026-12-11 06:3x】回血已缩到 1.5s，按 500ms 粒度采样，日志才有意义。
+    {
+        int steps = EPD_PRE_D4_CARRIER_MS / 500;
+        uint16_t a_min = 0xFFFF, a_max = 0, a_last = 0;
+        for (int i = 0; i < steps; i++) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            uint16_t a = pn5180_get_agc();
+            if (a > 0) {
+                if (a < a_min) a_min = a;
+                if (a > a_max) a_max = a;
+                a_last = a;
+            }
+            printf("[Stage 4.5]   recharge %dms/%dms AGC=%u\n",
+                   (i + 1) * 500, EPD_PRE_D4_CARRIER_MS, a);
         }
-        vTaskDelay(pdMS_TO_TICKS(200));
-    }
-    // 这条解读决定了后面怎么走，务必让它显式出现在日志里：
-    //   全 IDLE  -> 冷复位成功，屏幕干净，"BUSY 是残留任务" 成立
-    //   仍有 BUSY -> 冷复位 5 秒也没清掉，说明 BUSY 不是残留状态，而是这块屏的常态，
-    //                或者它真的在刷（此时 D4 会被它当成"插队"直接无视）
-    //   全 no answer -> DE 在刷新前不可用，Stage 6 的判据从根上不成立
-    if (pre_de_idle == 3) {
-        printf("[EPD PRE-DE] 判定：冷复位后屏幕已回到 IDLE，状态机干净。\n");
-    } else if (pre_de_busy > 0) {
-        printf("[EPD PRE-DE] 判定：冷复位后仍报 BUSY（%d/3）。BUSY 不是残留任务 —— "
-               "要么屏幕真在刷，要么这是它的常态。此时发 D4 很可能被判为插队。\n", pre_de_busy);
-    } else {
-        printf("[EPD PRE-DE] 判定：DE 在刷新前完全无应答（%d/3），Stage 6 的 DE 判据不可用。\n", pre_de_none);
+        if (EPD_PRE_D4_CARRIER_MS % 500) {
+            vTaskDelay(pdMS_TO_TICKS(EPD_PRE_D4_CARRIER_MS % 500));
+        }
+        if (a_min == 0xFFFF) a_min = 0;
+        printf("[Stage 4.5]   回血结束：AGC %u -> %u，波动 span=%u\n",
+               a_min, a_last, (unsigned)(a_max - a_min));
     }
 
-    // Stage 5: Trigger Refresh (D4) —— 单次发送，但先给足能量
+    // Stage 4.8（D4 前置 DE 探活）已被【删除】。
     //
-    // 【2026-12-11 05:0x 结论】test9 已经把 D4 的失败形态钉死：
-    //   D4 发出 -> 屏幕回 S(WTX)（链路层收下了）-> 之后 10 秒满窗口零帧，
-    //   且 AGC 195~199 几乎不动 —— 没有大电流动作，预充根本没启动。
-    // 而后续 Recover 又能重新寻卡成功，说明屏幕在 D4 之后是【掉电复位】了：
-    // 高压泵一启动就把储能抽干 -> 3.3V 母线塌陷 -> MCU 复位 -> 射频消失 -> 静默。
-    // 这同时解释了"画面不变"：复位那一瞬间帧缓存的 105KB 全丢，刷新从未开始。
+    // 【2026-12-11 06:3x 为什么删】用户确认这块屏本身就是无源屏、用手机能正常刷，
+    // 所以"能量不足"不是死结。既然手机和参考实现都能刷成功，差异只可能在
+    // 【我们多做了哪些动作】。对照参考实现，它的序列是：
+    //     寻卡 -> RATS -> D1 -> PIN -> D3 连续传 -> D4（一次性等满）-> DE 每 500ms 查
+    // 其中【没有任何一步】在 D4 之前查询状态。而这个 Stage 4.8 是我们自创的，
+    // 每次要在 D4 前额外灌 3 条 I-block（约 600ms + 3 次收发）。
+    // 它跑过 4 轮，结论永远是 status=01，从未提供过任何可行动的信息，
+    // 却让屏幕在"收到刷新命令"之前就先经历一轮多余的交互 —— 这是必须排除的变量。
+    // 唯一代价：少一条"链路是否活着"的前置读数。但 D4 能回 9000 本身就证明了链路，
+    // 所以这条读数是冗余的。
+
+
+    // Stage 5: Trigger Refresh (D4) —— 单次发送
     //
-    // 所以问题不是 D4 的参数（2000ms/fast 来自能刷成功的参考实现），
-    // 而是【D4 之前的储能不够撑起预充】。Stage 4.5 只回血 2 秒，
-    // 对弱耦合的 A0 屏远远不够。这里把回血拉到 EPD_PRE_D4_CARRIER_MS，
-    // 让屏幕在高压泵起振那一刻是满的。
+    // 【2026-12-11 06:3x 这一段的前提被彻底改写】
+    // 之前这里写着"屏幕 D4 后掉电复位、帧缓存全丢"，已证伪：test14 里 D4 回了 9000，
+    // 用户当场看到屏幕【闪了一下】—— 电泳动了，帧缓存也是好的（否则不会有反应）。
+    // 既然手机能正常刷这块无源屏，就不存在"能量不够"这个死结。
     //
-    // 另外：WTX 之后即使拿到最终状态字，也不能凭静默定罪（见 epd_trigger_refresh），
+    // 现在这条链路的定位是：D4 之前的一切（Stage 4.5 的 1.5s 回血）只是收尾余量，
+    // 真正要保证的是 D4 之后【不要再有任何发射】，让屏幕安静地把刷新走完。
+    // 参数也逐字节对齐成功实现：F0 D4 85 80 00（power=500ms，不是原来的 2000ms）。
+    //
+    // WTX 之后即使拿到最终状态字，也不能凭静默定罪（见 epd_trigger_refresh），
     // DE 才是"有没有真的在刷"的判据。
     printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4: Precharge=%dms, 单次发送)...\n",
            EPD_D4_POWER_MS);
@@ -661,86 +660,362 @@ static void nfc_refresh_worker_task(void *pvParameters)
              "正在触发高压电泳刷新 (D4 预充 %d ms)...", EPD_D4_POWER_MS);
     s_progress_percent = 85;
     int d4_rc = epd_trigger_refresh(EPD_D4_POWER_MS, false);
-    printf("[EPD D4] rc=%d (1=9000 confirmed, 2=accepted/pending DE, 0=no answer) AGC=%u\n",
+    printf("[EPD D4] rc=%d (1=9000 confirmed, 2=accepted/pending DE, 3=unknown->DE decides, 0=rejected) AGC=%u\n",
            d4_rc, pn5180_get_agc());
+
+    // 【2026-12-11 05:2x 决定性的流程修正：rc=3 不再等于失败】
+    // monitor_test11.txt 的 D4 是"发了、屏幕回了波形、本地解调被判协议错、0 字节入库"：
+    //   RX frame discarded: protocol_err=1 len=0 rx_status=0x00052000
+    // 我们据此判"屏幕没收到 D4"并结束任务，但这句话本身没有证据 ——
+    // 恰恰相反，RX 位置上了，说明屏幕回了东西。真正的结论只能是【不知道】。
+    // 而"不知道"交给 DE 就能变成"知道"：D4 之后继续保场 + 查 DE，
+    //   若 DE 从 01 变 00 -> 刷新真的走完了
+    //   若 DE 一直 01      -> D4 没被受理，屏还在等命令
+    //   若 DE 全程不应答   -> 屏幕在 D4 之后掉电复位了（这才是硬伤）
+    // 三种结果各自指向完全不同的修法，比"直接退出"多拿三倍信息，且代价只是一次保场。
+    // 只有屏幕明确拒绝（rc=0，6985/6982 安全态丢失）才立即结束。
     if (d4_rc == 0) {
-        printf("[ERROR] 触发刷新指令响应失败（D4 连 WTX 都没有，屏幕没收到这条命令）！\n");
-        snprintf(s_status_msg, sizeof(s_status_msg), "触发刷新指令响应失败（屏幕未收到 D4）！");
+        printf("[ERROR] 触发刷新指令被屏幕明确拒绝（安全态丢失/序列错）。\n");
+        snprintf(s_status_msg, sizeof(s_status_msg), "触发刷新指令被拒绝（需重建会话）！");
         s_refresh_error = true;
         s_refresh_busy = false;
         pn5180_rf_field_off();
         vTaskDelete(NULL);
         return;
     }
-    if (d4_rc == 1) {
+
+    // D4 结果未知时，只给一段短载波（覆盖预充即可），随后走 Stage 6 的三段式确认。
+    int post_d4_carrier_ms = EPD_POST_D4_CARRIER_MS;
+    if (d4_rc == 3) {
+        post_d4_carrier_ms = EPD_D4_UNKNOWN_CARRIER_MS;
+        printf("[EPD D4] 未收到可解析应答 = 结果未知（不是失败）。转入『盲发 + 重激活查证』：\n");
+        printf("         保场 %dms 后静默等待，再周期性重激活会话查 DE，用 DE 判定刷新有没有发生。\n",
+               post_d4_carrier_ms);
+        snprintf(s_status_msg, sizeof(s_status_msg), "刷新结果未知，正在用屏状态反推...");
+    } else if (d4_rc == 1) {
         printf("[EPD D4] 屏幕回 9000，刷新已确认启动。\n");
     } else {
         printf("[EPD D4] 屏幕以 S(WTX) 受理了 D4（未回最终状态字），转 DE 判定是否真的起刷。\n");
+    }
+
+    // ---------------------------------------------------------------
+    // Stage 5.1（新增 · 2026-12-11 06:4x）：锁定"闪的那一下"的前后 3 秒
+    //
+    // 现场事实链（test16，A0）：
+    //   D4 `F0 D4 85 80 00` 发出 -> S(WTX) #1..#15（约 7.5s）-> 回 03 90 00（受理）
+    //   -> 屏幕当场【闪一次】（用户目视）
+    //   -> 8s 保场期 AGC 194~196，span 仅 2（没有持续大电流）
+    //   -> 60s / 122s / 185s 三次探活【全部零应答】，irq=0x00004006（RX 位不置）
+    // 也就是说：闪完之后 8 秒内它就不再听我们说话了，而它并没有在刷
+    // （185 秒零应答 + 画面没变）。唯一从来没被采样过的时间窗就是这 0~8 秒。
+    //
+    // 这里从 D4 刚回 9000 的那一刻起，用 200ms 粒度连探 3 秒，把这段空白填上：
+    //   前几次能答 01(BUSY)  -> 前端活着、刷新已进入"忙"，之后才失联 => 中途掉电/被打断
+    //   一开始就零应答        -> 它在回完 9000 的瞬间就关了前端 => 前端关断由刷新触发
+    //   出现 00(IDLE)        -> 刷新其实在几秒内就走完了，画面没变是另一回事（帧缓存/映射）
+    // 这一条读数直接决定下一步是"改能量时序"还是"改帧缓存/映射"，不再靠猜。
+    if (d4_rc == 1) {
+        printf("\n[Stage 5.1] 锁定闪屏瞬间：200ms 粒度连探 3 秒（起点＝D4 刚回 9000）...\n");
+        int f_alive = 0, f_mute = 0, f_first_mute_ms = -1;
+        for (int i = 0; i < 15; i++) {
+            uint8_t st = 0xFF;
+            uint16_t agc = pn5180_get_agc();
+            int off_ms = (i + 1) * 200;
+            if (epd_query_de_to(&st, 300)) {
+                f_alive++;
+                printf("[Stage 5.1]   +%dms: %s AGC=%u\n", off_ms,
+                       st == 0x00 ? "IDLE(00) 已完成" : "BUSY(01) 刷新中", agc);
+            } else {
+                f_mute++;
+                if (f_first_mute_ms < 0) {
+                    f_first_mute_ms = off_ms;
+                    printf("[Stage 5.1]   +%dms: 无应答（首次失联）AGC=%u\n", off_ms, agc);
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        printf("[Stage 5.1]   汇总：应答 %d 次 / 无应答 %d 次，首次失联 %d ms\n",
+               f_alive, f_mute, f_first_mute_ms);
+        if (f_alive == 0) {
+            printf("[Stage 5.1]   判定：屏幕回完 9000 当场就关掉解调前端 —— 关前端是它执行刷新的第一步。\n");
+        } else if (f_first_mute_ms > 0) {
+            printf("[Stage 5.1]   判定：先能应答、%dms 后失联 —— 刷新跑了一小段后中断（能量/时序）。\n",
+                   f_first_mute_ms);
+        } else {
+            printf("[Stage 5.1]   判定：3 秒内全程可应答 —— 刷新期间前端没关，问题不在会话。\n");
+        }
     }
 
     // Stage 5.5: D4 之后的纯载波静默期
     // 屏幕回 S(WTX) 后就进预充（D4 里的 power=2000ms），这段时间它对任何 I-block 都
     // 可能不作答。先给 4 倍预充时长纯载波，不插任何帧，避免"主机插队"被判协议错；
     // 之后才转 DE 轮询。这里每秒打印一次 AGC，用来看天线负载有没有变化。
-    printf("\n[Stage 5.5] D4 后纯载波静默 %dms（不发送任何帧，只保场）...\n", EPD_POST_D4_CARRIER_MS);
-    snprintf(s_status_msg, sizeof(s_status_msg), "屏幕预充中，保持载波供电 (%dms)...", EPD_POST_D4_CARRIER_MS);
+    printf("\n[Stage 5.5] D4 后纯载波静默 %dms（不发送任何帧，只保场）...\n", post_d4_carrier_ms);
+    snprintf(s_status_msg, sizeof(s_status_msg), "屏幕预充中，保持载波供电 (%dms)...", post_d4_carrier_ms);
     {
-        int steps = EPD_POST_D4_CARRIER_MS / 1000;
+        int steps = post_d4_carrier_ms / 1000;
         for (int i = 0; i < steps; i++) {
             vTaskDelay(pdMS_TO_TICKS(1000));
             printf("[EPD D4] carrier %ds/%ds AGC=%u\n", i + 1, steps, pn5180_get_agc());
         }
-        if (EPD_POST_D4_CARRIER_MS % 1000) {
-            vTaskDelay(pdMS_TO_TICKS(EPD_POST_D4_CARRIER_MS % 1000));
+        if (post_d4_carrier_ms % 1000) {
+            vTaskDelay(pdMS_TO_TICKS(post_d4_carrier_ms % 1000));
         }
     }
 
-    // Stage 6: DE 闭环轮询等待刷新完成（对齐权威实现，不再"纯载波静默护航"）
-    printf("\n[Stage 6/6] 正在轮询 DE 忙状态，等待高压电泳刷新完成 (最长 %d 秒，300ms 一次)...\n",
-           EPD_ESCORT_HOLD_SECONDS);
-    snprintf(s_status_msg, sizeof(s_status_msg), "高压电泳刷新中，正在轮询屏幕忙状态确认完成...");
+    // Stage 6: 刷新确认 —— 静默 → 重激活 → 查 DE（最多 N 轮）
+    //
+    // 【2026-12-11 05:4x 架构修正】旧实现对着 D4 之后那个已经失效的 ISO-DEP 会话连发
+    // 300 秒 DE，全部 irq=0x00004006（RX 位不置，屏幕连波形都没发）—— 因为屏幕在收下
+    // D4 后退出/重启了会话，再往旧会话里灌 APDU 一条都不会回。
+    // 现在每轮：纯载波静默（不打扰它自主刷新）→ 关场重开重新 RATS 回到会话 → 查 DE。
+    // 这样"屏幕还活着吗"和"刷新到底完成没有"才第一次成为可回答的问题。
+    snprintf(s_status_msg, sizeof(s_status_msg), "高压电泳刷新中，正在等待并查询屏幕状态...");
     s_progress_percent = 86;
+    (void)on_escort_progress;   // 旧的连续轮询路径已由下面两条分支替代
 
-    bool escort_ok = epd_hold_and_keepalive_cb(EPD_ESCORT_HOLD_SECONDS, on_escort_progress);
-
-    // Stage 6.5: DE 闭环确认
-    // 【关键修正】busy_seen 必须继承 Stage 6 轮询期间的观察结果。
-    // 之前这里从 0 重新计数，导致护航里明明确认过"忙→空闲"，6.5 却因为"没看到忙"
-    // 而报未确认 —— 这正是"A1 明明刷出来了但日志/网页总说未确认"的由来。
-    snprintf(s_status_msg, sizeof(s_status_msg), "正在汇总屏幕忙状态，确认刷新是否真正完成...");
-    s_progress_percent = 98;
     bool refresh_confirmed = false;
-    int busy_seen = epd_refresh_was_busy() ? 1 : 0;
-    if (escort_ok && busy_seen > 0) {
-        refresh_confirmed = true;
-        printf("[EPD Driver] Refresh confirmed during DE polling (BUSY -> idle x%d).\n",
-               EPD_ESCORT_IDLE_CONFIRM);
-    } else {
-        for (int i = 0; i < 10; i++) {
+    int de_ans = 0, de_busy_cnt = 0, de_idle_cnt = 0, de_none_cnt = 0;
+    int rounds_reactivated = 0;
+
+    if (d4_rc == 1) {
+        // ---------- 路径一：D4 已回 9000 → 同一会话上连续轮询，绝不打断 ----------
+        // 【2026-12-11 06:0x 关键修正】这一段是 test14 之后新增的，也是本轮的核心。
+        //
+        // test14 事实：D4 在 S(WTX)x25 之后回了 `02 90 00`，说明屏幕当场受理并进入预充；
+        // 但 Stage 6 走的是"静默 60s -> 关场重开 -> 重新 RATS -> 查 3 次 DE"，
+        // 4 轮下来 DE 24 次全 BUSY、从未见 00，AGC 全程 195~197 几乎不动。
+        //
+        // 根因：D4 回 9000 时会话是【活的】（DE 能应答即为证），而关场重开会销毁会话、
+        // 让屏幕跟着掉电，把正在进行的电泳刷新硬生生打断 —— 这正对应"屏幕一瞬间有反应"。
+        // 参考实现就在同一会话上每 500ms 连查 refresh_status 直到 00，从不关场。
+        printf("\n[Stage 6/6] D4 已回 9000 → 静默保场为主 + 稀疏探活"
+               "（每 %ds 静默后探 1 次 DE，最长 %ds，不关场、不重建会话）...\n",
+               EPD_D4_OK_POLL_MS / 1000, EPD_D4_OK_POLL_SECONDS);
+
+        const uint32_t total_ms = (uint32_t)EPD_D4_OK_POLL_SECONDS * 1000u;
+        uint32_t t_start = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        uint32_t elapsed = 0;
+        int idle_streak = 0;
+        int probe_cnt = 0;
+        uint16_t agc_min = 0xFFFF, agc_max = 0;
+        uint16_t agc_ref = pn5180_get_agc();   // D4 刚受理那一刻的 AGC，作为负载基线
+
+        while (1) {
+            elapsed = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - t_start;
+            if (elapsed >= total_ms) break;
+
+            // --- 静默保场段：完全不发射，只维持射频场 ---
+            // 【为什么不再 500ms 连查】test15 实测 240s 内 87 次查询【全部】零应答、
+            // 全部 irq=0x4006（RX 不置）。屏幕进入高压刷新就关掉射频前端，此时发射
+            // 等于往虚空里喊，且每次都扰动天线负载。参考实现能 500ms 连查是因为它
+            // 有额外供电、屏幕不需要关前端；我们没有那个前提，只能"少打扰、多保场"。
+            uint32_t quiet_target = elapsed + (uint32_t)EPD_D4_OK_POLL_MS;
+            if (quiet_target > total_ms) quiet_target = total_ms;
+            while (elapsed < quiet_target) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                elapsed = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - t_start;
+                uint16_t a = pn5180_get_agc();
+                if (a > 0) {
+                    if (a < agc_min) agc_min = a;
+                    if (a > agc_max) agc_max = a;
+                }
+                int pct = 86 + (int)((elapsed * 12u) / total_ms);
+                if (pct > 98) pct = 98;
+                s_progress_percent = pct;
+            }
+            snprintf(s_status_msg, sizeof(s_status_msg),
+                     "高压刷新中（静默保场 %lu/%ds，已探活 %d 次）...",
+                     (unsigned long)(elapsed / 1000u), EPD_D4_OK_POLL_SECONDS, probe_cnt);
+            if (elapsed >= total_ms) break;
+
+            // --- 探活段：只探一次，目的是恰好抓到屏幕前端恢复的那一瞬间 ---
+            probe_cnt++;
             uint8_t st = 0xFF;
-            if (epd_query_de(&st)) {
-                printf("[EPD Driver] DE status %d/10: %s\n", i + 1, st == 0x01 ? "BUSY (still refreshing)" : "IDLE");
-                if (st == 0x01) busy_seen++;
-                if (st == 0x00 && busy_seen > 0) {
-                    refresh_confirmed = true;
-                    break;
+            uint16_t agc_now = pn5180_get_agc();
+            if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
+                de_ans++;
+                if (st == 0x00) {
+                    de_idle_cnt++;
+                    idle_streak++;
+                    printf("[Stage 6]   探活 #%d @%ds: IDLE(00) %d/%d AGC=%u\n",
+                           probe_cnt, (int)(elapsed / 1000), idle_streak,
+                           EPD_ESCORT_IDLE_CONFIRM, agc_now);
+                    if (idle_streak >= EPD_ESCORT_IDLE_CONFIRM) {
+                        refresh_confirmed = true;
+                        printf("[Stage 6]   刷新完成确认：连续 %d 次 IDLE(00)，耗时 %lums\n",
+                               EPD_ESCORT_IDLE_CONFIRM, (unsigned long)elapsed);
+                        break;
+                    }
+                } else {
+                    de_busy_cnt++;
+                    idle_streak = 0;
+                    printf("[Stage 6]   探活 #%d @%ds: BUSY(01) AGC=%u（基线 %u，偏移 %+d）\n",
+                           probe_cnt, (int)(elapsed / 1000), agc_now, agc_ref,
+                           (int)agc_now - (int)agc_ref);
                 }
             } else {
-                printf("[EPD Driver] DE status %d/10: no valid answer\n", i + 1);
+                de_none_cnt++;
+                printf("[Stage 6]   探活 #%d @%ds: 无应答（前端仍关闭，刷新期内属正常）AGC=%u\n",
+                       probe_cnt, (int)(elapsed / 1000), agc_now);
             }
-            vTaskDelay(pdMS_TO_TICKS(1500));
+        }
+
+        // 【2026-12-11 06:2x】同会话探活整段零应答时，做一次"重激活 + 探 DE"。
+        // 目的不是催它刷新，而是回答一个决定下一步动作的问题：屏幕到底还活着吗？
+        //   重激活成功 + DE 回 01 -> 屏幕活着但刷新未完成（能量/时序问题，可继续调）
+        //   重激活成功 + DE 回 00 -> 其实早已刷完（画面应已变化）
+        //   重激活失败           -> 屏幕无法被唤醒（硬件/能量硬伤）
+        // 这一段的价值在于：把"零应答"从含糊的失败，变成三种可区分的事实。
+        if (!refresh_confirmed && de_ans == 0) {
+            printf("[Stage 6] 同会话 %ds 内 DE 零应答，做一次重激活确认屏幕是否仍然活着...\n",
+                   EPD_D4_OK_POLL_SECONDS);
+            if (nfc_session_recover(&info, 99)) {
+                rounds_reactivated++;
+                for (int i = 0; i < 3; i++) {
+                    uint8_t st2 = 0xFF;
+                    if (epd_query_de_to(&st2, EPD_DE_POLL_TO_MS)) {
+                        de_ans++;
+                        if (st2 == 0x00) de_idle_cnt++; else de_busy_cnt++;
+                        printf("[Stage 6]   重激活后 DE %d/3: %s AGC=%u\n", i + 1,
+                               st2 == 0x00 ? "IDLE(00) 已完成" : "BUSY(01) 仍未完成",
+                               pn5180_get_agc());
+                    } else {
+                        de_none_cnt++;
+                        printf("[Stage 6]   重激活后 DE %d/3: 无应答 AGC=%u\n",
+                               i + 1, pn5180_get_agc());
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                }
+                if (de_idle_cnt >= 3) {
+                    refresh_confirmed = true;
+                    printf("[Stage 6]   重激活后连续 IDLE(00) → 判定刷新其实已完成。\n");
+                }
+            } else {
+                printf("[Stage 6]   重激活失败：屏幕无法被唤醒（疑似掉电或能量硬伤）\n");
+            }
+        }
+
+        // 【2026-12-11 06:4x】二次触发验证。
+        // "屏幕闪的那一下"是目前唯一确定的电泳动作，它出现在 D4 被受理的瞬间。
+        // 重激活成功后再发一次 D4：若还能再闪一次/再拿到 9000，说明触发链路完全可复现、
+        // 屏幕没有锁死，问题只剩"一次触发为什么跑不到底"；若既不再闪也不再应答，
+        // 说明它已进入不可恢复的锁定态，那就得靠彻底断电而不是软件时序。
+        if (!refresh_confirmed) {
+            printf("[Stage 6]   二次 D4：验证刷新是否可被再次触发（请观察屏幕是否再闪一次）...\n");
+            int rc2 = epd_trigger_refresh(EPD_D4_POWER_MS, false);
+            printf("[Stage 6]   二次 D4 rc=%d (1=9000 / 2=受理 / 3=未知 / 0=拒绝) AGC=%u\n",
+                   rc2, pn5180_get_agc());
+            if (rc2 == 1) {
+                printf("[Stage 6]   二次 D4 同样拿到 9000 → 触发链路可复现，屏幕未锁死。\n");
+            }
+        }
+
+        if (agc_min == 0xFFFF) agc_min = 0;
+        printf("[Stage 6] 探活结束：DE 应答 %d 次（BUSY %d / IDLE %d），无应答 %d 次；"
+               "AGC min=%u max=%u span=%u\n",
+               de_ans, de_busy_cnt, de_idle_cnt, de_none_cnt, agc_min, agc_max,
+               (unsigned)(agc_max - agc_min));
+    } else {
+        // ---------- 路径二：D4 结果未知/仅受理 → 静默 + 周期重激活查证 ----------
+        printf("\n[Stage 6/6] 刷新确认：静默 %ds → 重激活会话 → 查 DE，最多 %d 轮...\n",
+               EPD_REFRESH_QUIET_SECONDS, EPD_REFRESH_VERIFY_ROUNDS);
+
+    for (int round = 0; round < EPD_REFRESH_VERIFY_ROUNDS && !refresh_confirmed; round++) {
+        int quiet_s = (round == 0) ? EPD_REFRESH_QUIET_SECONDS : EPD_REFRESH_QUIET_STEP_SECONDS;
+        printf("\n[Stage 6] 第 %d/%d 轮：纯载波静默 %ds（不发任何帧，让屏幕自主完成刷新）...\n",
+               round + 1, EPD_REFRESH_VERIFY_ROUNDS, quiet_s);
+        for (int i = 0; i < quiet_s; i++) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            if ((i + 1) % 15 == 0 || i + 1 == quiet_s) {
+                printf("[Stage 6]   quiet %ds/%ds AGC=%u\n", i + 1, quiet_s, pn5180_get_agc());
+            }
+            if (s_progress_percent < 96) s_progress_percent++;
+        }
+
+        printf("[Stage 6] 第 %d 轮：重激活 ISO-DEP 会话（D4 后旧会话已失效，必须重新 RATS 才能查 DE）...\n",
+               round + 1);
+        if (!nfc_session_recover(&info, round + 1)) {
+            printf("[Stage 6] 第 %d 轮重激活失败：屏幕可能仍在刷新并关闭了射频前端，继续等待。\n",
+                   round + 1);
+            de_none_cnt++;
+            continue;
+        }
+        rounds_reactivated++;
+        printf("[Stage 6] 第 %d 轮重激活成功，查询 DE 3 次...\n", round + 1);
+
+        for (int k = 0; k < 3; k++) {
+            uint8_t st = 0xFF;
+            if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
+                de_ans++;
+                if (st == 0x00) {
+                    de_idle_cnt++;
+                    refresh_confirmed = true;   // 00 = 已完成（参考实现 parse_refresh_status）
+                } else {
+                    de_busy_cnt++;
+                }
+                printf("[Stage 6]   DE %d/3: status=%02X (%s) AGC=%u\n",
+                       k + 1, st, (st == 0x00) ? "IDLE 已完成" : "BUSY 仍在刷新",
+                       pn5180_get_agc());
+                if (refresh_confirmed) break;
+            } else {
+                de_none_cnt++;
+                printf("[Stage 6]   DE %d/3: no answer AGC=%u\n", k + 1, pn5180_get_agc());
+            }
+            vTaskDelay(pdMS_TO_TICKS(1000));
         }
     }
+    }   // end else (d4_rc != 1)
+
+    // Stage 6.5: 汇总判定
+    snprintf(s_status_msg, sizeof(s_status_msg), "正在汇总屏幕忙状态，确认刷新是否真正完成...");
+    s_progress_percent = 98;
     if (refresh_confirmed) {
-        printf("[EPD Driver] Refresh confirmed by DE: busy -> idle.\n");
+        printf("[EPD Driver] 刷新已确认完成：DE 回 00（IDLE）。\n");
     } else if (d4_rc == 1) {
-        printf("[EPD Driver] DE 未观察到忙状态，但 D4 已回 9000（受理语义明确），按已启动处理。\n");
+        // D4 已回 9000：链路、命令、会话、权限这四层【全部证明是通的】。
+        // 所以这里剩下的只是"电泳为什么没跑完"，必须按物理情形再细分，不能再笼统报失败。
+        printf("[ERROR][EPD Driver] D4 已受理(9000)，但 %ds 内未等到 IDLE(00)。\n",
+               EPD_D4_OK_POLL_SECONDS);
+        printf("[ERROR][EPD Driver] 探活结果：应答 %d 次（BUSY %d / IDLE %d），无应答 %d 次；"
+               "额外重激活成功 %d 轮\n",
+               de_ans, de_busy_cnt, de_idle_cnt, de_none_cnt, rounds_reactivated);
+        if (de_ans == 0 && rounds_reactivated > 0) {
+            printf("[ERROR] 结论E2：同会话零应答、重激活后才活（回 BUSY）\n");
+            printf("[ERROR]        → 刷新期间屏幕关闭 NFC 前端并丢了会话；重上电状态仍是\"未完成\"。\n");
+            printf("[ERROR]        对照 test14 用户观察到的\"屏幕闪了一下\"：电泳启动过，但没走完。\n");
+        } else if (de_ans == 0) {
+            printf("[ERROR] 结论E1：同会话零应答，且重激活也失败 → 屏幕起振后失联、无法唤醒。\n");
+            printf("[ERROR]        注意：这【不等于】能量不足（手机可正常刷），更可能是时序/会话被中断。\n");
+        } else {
+            printf("[ERROR] 结论E3：屏幕全程可应答但恒 BUSY → 电泳未推进（命令或时序）。\n");
+        }
+        printf("[ERROR]   可试方向：① D3 块间隙 1000ms -> 300ms，缩短整段照射时间\n");
+        printf("[ERROR]             ② D4 power 上下各试一档（0x85 / 0xB2）\n");
+        printf("[ERROR]             ③ 核对 D3 帧缓存完整性（解压长度 / 包序 / 块号），\n");
+        printf("[ERROR]                屏幕若判定缓存不完整会拒绝推进刷新并一直报 01\n");
     } else {
-        // 屏幕只是"受理"（S(WTX)/6986），DE 全程没看到忙状态 —— 刷新实际没有发生。
-        // 这种情况必须如实报错，不能再像旧版本那样报"大功告成"。
-        printf("[ERROR][EPD Driver] 屏幕受理了 D4 但从未进入刷新（DE 全程无 BUSY）→ 刷新未发生！\n");
+        // 按"重激活是否成功"和"DE 是否应答"给出可执行的结论，而不是一句笼统的"未发生"。
+        printf("[ERROR][EPD Driver] 刷新未确认完成。DE 查询：应答 %d 次（BUSY %d / IDLE %d），"
+               "无应答 %d 次；重激活成功 %d 轮\n",
+               de_ans, de_busy_cnt, de_idle_cnt, de_none_cnt, rounds_reactivated);
+        printf("[ERROR][EPD Driver] D4 返回码 rc=%d (1=9000 / 2=受理 / 3=本地解调失败即未知)\n", d4_rc);
+        if (rounds_reactivated == 0) {
+            printf("[ERROR] 结论A：每一轮重激活都失败 → 屏幕彻底不可寻，射频前端完全关闭。\n");
+            printf("[ERROR]       优先怀疑能量：D4 起振抽干储能后 MCU 没能重启。下一步降 D4 power 并延长供场。\n");
+        } else if (de_ans == 0) {
+            printf("[ERROR] 结论B：重激活成功（能寻卡、能 RATS、能读 D1）但 DE 零应答。\n");
+            printf("[ERROR]       屏幕活着且已退出刷新态，却拒绝 DE → 命令/权限层问题。\n");
+            printf("[ERROR]       下一步：核对 DE 请求前是否必须先做 D8/PIN（认证在重激活里已做），或 DE 前置状态。\n");
+        } else if (de_busy_cnt == de_ans) {
+            printf("[ERROR] 结论C：DE 恒 BUSY(01) → 屏幕承认\"尚未刷完\"，但刷新从未推进。\n");
+            printf("[ERROR]       这是好消息：链路、命令、会话全都通，缺的只是能量。下一步降到 D4 power=500ms 试试。\n");
+        } else {
+            printf("[ERROR] 结论D：DE 偶发应答 → 链路不稳，需先稳定寻卡/会话再谈刷新。\n");
+        }
         snprintf(s_status_msg, sizeof(s_status_msg),
-                 "刷新未发生：屏幕收下了指令但没有进入高压刷新（DE 无忙状态）");
+                 "刷新未确认：DE 应答 %d 次(BUSY %d/IDLE %d)、无应答 %d 次、重激活 %d 轮",
+                 de_ans, de_busy_cnt, de_idle_cnt, de_none_cnt, rounds_reactivated);
         s_refresh_error = true;
         s_refresh_done = false;
         s_refresh_busy = false;

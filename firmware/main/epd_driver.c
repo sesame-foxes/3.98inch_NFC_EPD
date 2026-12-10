@@ -87,38 +87,63 @@ bool epd_authenticate(void) {
     uint8_t resp[64];
     int len = isodep_transceive(CMD_D8, sizeof(CMD_D8), resp, sizeof(resp), 3000);
     uint16_t sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
+    bool d8_ok = (sw == 0x9000);
 
-    // 【2026-12-11 03:2x】D8 只要不是 9000，就必须走 PIN 兜底，不能直接判失败。
-    // 现场（monitor_test3.txt）出现过：复场激活后 D1（5 字节）读得回来，
-    // 紧接着 D8（10 字节）却 SW=0000 无应答，旧逻辑立刻 return false，
-    // 上层随即打"屏幕可能已离开天线"并【放弃整个刷屏任务】——屏幕明明就在天线上。
-    // 储能边缘状态下，屏幕对短帧还能应答、对长帧会丢，这不是"卡没了"。
-    if (sw != 0x9000) {
-        if (sw == 0x6985) {
-            printf("[EPD Driver] D8 reported 6985 (PIN required), validating standard PIN...\n");
-        } else {
-            printf("[EPD Driver] D8 gave SW=%04X (%s), falling back to PIN auth anyway...\n",
-                   sw, isodep_sw_string(sw));
-        }
-        len = isodep_transceive(CMD_PIN, sizeof(CMD_PIN), resp, sizeof(resp), 2000);
-        sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
-        if (sw != 0x9000) {
-            printf("[EPD Driver] PIN verification failed: SW=%04X (%s)\n", sw, isodep_sw_string(sw));
-            return false;
-        }
-        printf("[EPD Driver] PIN verified successfully (9000)\n");
-
-        // Re-check D8
-        len = isodep_transceive(CMD_D8, sizeof(CMD_D8), resp, sizeof(resp), 3000);
-        sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
+    if (d8_ok) {
+        printf("[EPD Driver] D8 already 9000 (session already authorized)\n");
+    } else if (sw == 0x6985) {
+        printf("[EPD Driver] D8 reported 6985 (PIN required)\n");
+    } else {
+        printf("[EPD Driver] D8 gave SW=%04X (%s), falling back to PIN auth anyway...\n",
+               sw, isodep_sw_string(sw));
     }
 
-    if (sw != 0x9000) {
-        printf("[EPD Driver] D8 permission check failed: SW=%04X (%s)\n", sw, isodep_sw_string(sw));
+    // 【2026-12-11 06:5x 关键修正：PIN 必须验证【两次】】
+    //
+    // 这是本轮最有价值的发现，来自两个互相独立、都实测能刷出画面的实现：
+    //   gitee kur0neko/huawei-epd-pn532  epd_writer.py:
+    //       verify = bytes.fromhex('0020000105') + pin
+    //       for i in range(2): require_success(exchange(verify, f'本地验证{i+1}'))
+    //   github D4U-DoforYou/NFC-card-reader  display/huawei.py:
+    //       for attempt in range(2): require_success(await session.exchange(uid, verify), "PIN")
+    //       （web/src/core/epd/huawei.ts 同样是 for attempt < 2）
+    // 两份实现、两套不同硬件（PN532 / CLRC663），都无条件连发两次 VERIFY，而且都能刷成功。
+    // 我们一直只发一次，还是"只在 D8 非 9000 时才发"。
+    //
+    // 这与现场现象严丝合缝：一次 VERIFY 只解锁到"能写帧缓存"这一级（所以 D3 56 包全 ACK、
+    // D4 也回 9000 受理），但刷新引擎那一级没解锁 —— 于是 D4 被受理、屏幕【闪一下就停】，
+    // 之后再不响应任何命令。也就是说：9000 只代表"命令语法被接受"，不代表"允许执行刷新"。
+    //
+    // 因此改为与两份参考实现一致：无条件连发两次 VERIFY。
+    // 第一次失败、D8 本来就 9000 时不算致命（老会话可能已授权）；第二次失败才判失败。
+    bool pin_ok = false;
+    for (int i = 0; i < 2; i++) {
+        len = isodep_transceive(CMD_PIN, sizeof(CMD_PIN), resp, sizeof(resp), 2000);
+        sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
+        printf("[EPD Driver] PIN verify %d/2: SW=%04X%s\n", i + 1, sw,
+               sw == 0x9000 ? " (9000)" : "");
+        if (sw == 0x9000) {
+            pin_ok = true;
+        } else if (i == 1) {
+            printf("[EPD Driver] PIN verification failed: SW=%04X (%s)\n",
+                   sw, isodep_sw_string(sw));
+            return false;
+        }
+    }
+    if (!pin_ok && !d8_ok) {
+        printf("[EPD Driver] PIN never returned 9000 and D8 not authorized\n");
         return false;
     }
 
-    printf("[EPD Driver] EPD Security Access Granted (9000)\n");
+    // 复核 D8：两份参考实现都不做这一步，保留它只是为了在日志里留下"权限确实拿到了"的证据。
+    len = isodep_transceive(CMD_D8, sizeof(CMD_D8), resp, sizeof(resp), 3000);
+    sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
+    if (sw != 0x9000) {
+        printf("[EPD Driver] D8 re-check gave SW=%04X (%s)（PIN 已通过，不再据此判死）\n",
+               sw, isodep_sw_string(sw));
+    }
+
+    printf("[EPD Driver] EPD Security Access Granted (PIN x2)\n");
     return true;
 }
 
@@ -234,10 +259,22 @@ int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
                    pn5180_get_agc());
             return 2;
         }
-        printf("[EPD Driver] D4 no answer (rc=%d, saw_wtx=0, AGC=%u). No resend: "
-               "a second D4 while the panel is precharging violates ISO14443-4.\n",
+        // 【2026-12-11 05:2x 关键语义修正：0 -> 3】
+        // 以前这里 return 0（=失败），上层立刻判"触发刷新指令响应失败"并结束整个任务。
+        // 但 monitor_test11.txt 证明这个"无应答"并不是屏幕没收到：
+        //   RX frame discarded: protocol_err=1 integrity_err=0 len=0 rx_status=0x00052000
+        // PN5180 的 RX 位置置上了（说明屏幕确实回了波形），只是解调被判协议错、
+        // 一个字节都没收进来就被丢弃。也就是说【我们不知道 D4 成没成】，
+        // 而不是【D4 失败了】。把"不知道"当成"失败"直接退出，等于把唯一可能成功的
+        // 一轮亲手掐死 —— 而且这已经是第十几次了。
+        // 参考实现（epd_writer.py）之所以能在 D4 上 require_success，是因为它用 PN532
+        // 前端，同样的物理场景下能正常解调；换成 PN5180 就收不到。这不是协议问题。
+        // 新语义：3 = 未收到可解析应答（结果未知），必须由上层用 DE 反推，
+        // 绝不能直接判死。真正的"拒绝"（6985/6982）仍然是 0。
+        printf("[EPD Driver] D4 no parsable answer (rc=%d, saw_wtx=0, AGC=%u) -> UNKNOWN, "
+               "must verify via DE. No resend (protocol violation).\n",
                len, pn5180_get_agc());
-        return 0;
+        return 3;
     }
 
     uint16_t sw = ((uint16_t)resp[len - 2] << 8) | resp[len - 1];
