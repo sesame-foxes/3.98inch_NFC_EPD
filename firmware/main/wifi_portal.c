@@ -698,6 +698,54 @@ static void nfc_refresh_worker_task(void *pvParameters)
         printf("[EPD D4] 屏幕以 S(WTX) 受理了 D4（未回最终状态字），转 DE 判定是否真的起刷。\n");
     }
 
+    // ---------------------------------------------------------------
+    // Stage 5.1（新增 · 2026-12-11 06:4x）：锁定"闪的那一下"的前后 3 秒
+    //
+    // 现场事实链（test16，A0）：
+    //   D4 `F0 D4 85 80 00` 发出 -> S(WTX) #1..#15（约 7.5s）-> 回 03 90 00（受理）
+    //   -> 屏幕当场【闪一次】（用户目视）
+    //   -> 8s 保场期 AGC 194~196，span 仅 2（没有持续大电流）
+    //   -> 60s / 122s / 185s 三次探活【全部零应答】，irq=0x00004006（RX 位不置）
+    // 也就是说：闪完之后 8 秒内它就不再听我们说话了，而它并没有在刷
+    // （185 秒零应答 + 画面没变）。唯一从来没被采样过的时间窗就是这 0~8 秒。
+    //
+    // 这里从 D4 刚回 9000 的那一刻起，用 200ms 粒度连探 3 秒，把这段空白填上：
+    //   前几次能答 01(BUSY)  -> 前端活着、刷新已进入"忙"，之后才失联 => 中途掉电/被打断
+    //   一开始就零应答        -> 它在回完 9000 的瞬间就关了前端 => 前端关断由刷新触发
+    //   出现 00(IDLE)        -> 刷新其实在几秒内就走完了，画面没变是另一回事（帧缓存/映射）
+    // 这一条读数直接决定下一步是"改能量时序"还是"改帧缓存/映射"，不再靠猜。
+    if (d4_rc == 1) {
+        printf("\n[Stage 5.1] 锁定闪屏瞬间：200ms 粒度连探 3 秒（起点＝D4 刚回 9000）...\n");
+        int f_alive = 0, f_mute = 0, f_first_mute_ms = -1;
+        for (int i = 0; i < 15; i++) {
+            uint8_t st = 0xFF;
+            uint16_t agc = pn5180_get_agc();
+            int off_ms = (i + 1) * 200;
+            if (epd_query_de_to(&st, 300)) {
+                f_alive++;
+                printf("[Stage 5.1]   +%dms: %s AGC=%u\n", off_ms,
+                       st == 0x00 ? "IDLE(00) 已完成" : "BUSY(01) 刷新中", agc);
+            } else {
+                f_mute++;
+                if (f_first_mute_ms < 0) {
+                    f_first_mute_ms = off_ms;
+                    printf("[Stage 5.1]   +%dms: 无应答（首次失联）AGC=%u\n", off_ms, agc);
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+        printf("[Stage 5.1]   汇总：应答 %d 次 / 无应答 %d 次，首次失联 %d ms\n",
+               f_alive, f_mute, f_first_mute_ms);
+        if (f_alive == 0) {
+            printf("[Stage 5.1]   判定：屏幕回完 9000 当场就关掉解调前端 —— 关前端是它执行刷新的第一步。\n");
+        } else if (f_first_mute_ms > 0) {
+            printf("[Stage 5.1]   判定：先能应答、%dms 后失联 —— 刷新跑了一小段后中断（能量/时序）。\n",
+                   f_first_mute_ms);
+        } else {
+            printf("[Stage 5.1]   判定：3 秒内全程可应答 —— 刷新期间前端没关，问题不在会话。\n");
+        }
+    }
+
     // Stage 5.5: D4 之后的纯载波静默期
     // 屏幕回 S(WTX) 后就进预充（D4 里的 power=2000ms），这段时间它对任何 I-block 都
     // 可能不作答。先给 4 倍预充时长纯载波，不插任何帧，避免"主机插队"被判协议错；
@@ -845,6 +893,21 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 }
             } else {
                 printf("[Stage 6]   重激活失败：屏幕无法被唤醒（疑似掉电或能量硬伤）\n");
+            }
+        }
+
+        // 【2026-12-11 06:4x】二次触发验证。
+        // "屏幕闪的那一下"是目前唯一确定的电泳动作，它出现在 D4 被受理的瞬间。
+        // 重激活成功后再发一次 D4：若还能再闪一次/再拿到 9000，说明触发链路完全可复现、
+        // 屏幕没有锁死，问题只剩"一次触发为什么跑不到底"；若既不再闪也不再应答，
+        // 说明它已进入不可恢复的锁定态，那就得靠彻底断电而不是软件时序。
+        if (!refresh_confirmed) {
+            printf("[Stage 6]   二次 D4：验证刷新是否可被再次触发（请观察屏幕是否再闪一次）...\n");
+            int rc2 = epd_trigger_refresh(EPD_D4_POWER_MS, false);
+            printf("[Stage 6]   二次 D4 rc=%d (1=9000 / 2=受理 / 3=未知 / 0=拒绝) AGC=%u\n",
+                   rc2, pn5180_get_agc());
+            if (rc2 == 1) {
+                printf("[Stage 6]   二次 D4 同样拿到 9000 → 触发链路可复现，屏幕未锁死。\n");
             }
         }
 
