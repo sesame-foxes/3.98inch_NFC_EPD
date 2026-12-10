@@ -146,6 +146,15 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
                 // 恢复原始 I-block 帧，防止被中间 WTX 响应覆盖
                 memcpy(tx_frame, orig_tx_frame, orig_tx_len);
                 tx_len = orig_tx_len;
+                // ★ 块号失步恢复：屏幕端可能已收下该 I-block 但应答丢失，
+                //   此时它期待的是下一个块号；一直重发同块号会被当作重复帧丢弃 → 死锁。
+                //   每 3 次重试切换一次块号重新封装 PCB，重新与屏幕端同步。
+                if (chunk_retries > 0 && (chunk_retries % 3) == 0) {
+                    s_block_number ^= 1;
+                    tx_frame[0] = (0x02 | (s_block_number & 0x01)) | (more ? 0x10 : 0x00);
+                    printf("[ISODEP-DIAG] toggle block no -> %d, pcb=0x%02x (retry=%d)\n",
+                           s_block_number, tx_frame[0], chunk_retries);
+                }
                 vTaskDelay(pdMS_TO_TICKS(50));
                 continue;
             }

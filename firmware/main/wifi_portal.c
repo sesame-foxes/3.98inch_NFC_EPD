@@ -253,7 +253,7 @@ static void nfc_refresh_worker_task(void *pvParameters)
         ram_off += pkt_len;
 
         bool pkt_success = false;
-        uint32_t timeout = is_last_in_block ? 3500 : 2000;
+        uint32_t timeout = is_last_in_block ? 6000 : 4000;
         uint8_t resp[32];
 
         for (int retry = 0; retry < 8; retry++) {

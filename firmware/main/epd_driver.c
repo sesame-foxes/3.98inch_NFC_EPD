@@ -90,7 +90,7 @@ bool epd_transfer_packets(const epd_packet_t *packets, int count) {
     for (int i = 0; i < count; i++) {
         const epd_packet_t *pkt = &packets[i];
         bool pkt_success = false;
-        uint32_t d3_timeout = pkt->last_in_block ? 3500 : 2000;
+        uint32_t d3_timeout = pkt->last_in_block ? 6000 : 4000;
 
         for (int retry = 0; retry < 5; retry++) {
             int len = isodep_transceive(pkt->inf, pkt->len, resp, sizeof(resp), d3_timeout);
