@@ -142,7 +142,9 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 // DE 探活成功（屏幕只是忙）时允许额外重发的次数：这条路径不重建会话，代价极低
 #define EPD_PKT_ALIVE_RETRIES     6
 // 6 -> 8：允许"自适应块间隙 400→800→1200"这三级收敛各失败一次还有余量
-#define EPD_MAX_SESSION_RECOVER   8
+// 断点续传模式下需要更多轮：实测单次会话续航 16~30 包，56 包约需 2~4 个会话，
+// 留 15 次余量（每多轮成本仅 3.8s 重建 + 3s 预充）。
+#define EPD_MAX_SESSION_RECOVER   15
 #define EPD_RECOVER_POLL_TRIES    20
 
 static bool nfc_poll_card(uint8_t *uid, uint8_t *sak, int max_polls)
@@ -419,21 +421,17 @@ static void nfc_refresh_worker_task(void *pvParameters)
                        pn5180_get_agc());
             }
 
-            // 只要在传图途中失步，就按"能量不足"处理：块间隙翻倍（2000→4000ms 封顶）。
-            // 不再把它放在 RATS 成功分支里——那条路径在 DE 先失败时根本走不到。
-            if (block_gap_ms < 4000) {
-                uint32_t ng = block_gap_ms * 2;
-                if (ng > 4000) ng = 4000;
-                printf("[EPD ADAPT] 块间隙自适应 %lums -> %lums（补偿卡内储能不足）\n",
-                       (unsigned long)block_gap_ms, (unsigned long)ng);
-                block_gap_ms = ng;
-            }
+            // 【不再自适应加大块间隙】改成断点续传后，失步是"单次会话能量预算耗尽"的
+            // 预期行为，而不是"参数不够"。若还每次失步都翻倍，间隙会一路涨到 4000ms，
+            // 56 包光等待就要 224 秒，而续传本来就能把断掉的部分补回来。
+            // 固定用 EPD_D3_BLOCK_GAP_MS（2000ms），把时间预算留给续传。
 
             if (card_idle && epd_read_identity(&info) && epd_authenticate()) {
-                printf("[NFC Recover] 免断场复场，会话原地重建，从第 1/%d 分包重发\n", s_packet_count);
-                pkt_index = 0;
-                ram_off = 0;
-                s_progress_percent = 45;
+                // 【断点续传】不再 pkt_index/ram_off 归零。
+                // 实测单次会话续航上限只有 16~30 包（56 包总量），整幅重传在数学上
+                // 就不可能成功——这正是"频繁通信失步"的真正含义：必败，而非随机失败。
+                printf("[NFC Recover] 免断场复场，会话原地重建，从第 %d/%d 分包续传\n",
+                       pkt_index + 1, s_packet_count);
                 continue;
             }
             if (card_idle) {
@@ -451,10 +449,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 fatal = true;
                 break;
             }
-            printf("[NFC Recover] 会话已重建，从第 1/%d 分包重新下发整幅点阵\n", s_packet_count);
-            pkt_index = 0;
-            ram_off = 0;
-            s_progress_percent = 45;
+            printf("[NFC Recover] 会话已重建，从第 %d/%d 分包断点续传（不再整幅重来）\n",
+                   pkt_index + 1, s_packet_count);
             continue;
         }
 
