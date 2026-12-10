@@ -266,7 +266,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
             uint16_t agc = pn5180_get_agc();
             printf("\n  [WARN][EPD RAM] Packet [%d/%d] retry %d: len=%d, SW=%04X (AGC=%d)\n",
                    i + 1, s_packet_count, retry + 1, len, sw, agc);
-            vTaskDelay(pdMS_TO_TICKS(120)); // 纯载波回血储能延时
+            // 失败后延长纯载波回血：让无源屏储能电容充分补充（len=-1 多为场耦合/欠压）
+            vTaskDelay(pdMS_TO_TICKS(400));
         }
 
         if (!pkt_success) {
@@ -293,6 +294,13 @@ static void nfc_refresh_worker_task(void *pvParameters)
             vTaskDelay(pdMS_TO_TICKS(EPD_D3_BLOCK_GAP_MS));
         } else {
             vTaskDelay(pdMS_TO_TICKS(EPD_D3_SUBPACKET_GAP_MS));
+        }
+
+        // 周期性纯载波回血：保持射频场、暂停数据，给无源屏储能电容充电
+        if ((i + 1) % EPD_RECHARGE_EVERY_N == 0 && (i + 1) < s_packet_count) {
+            vTaskDelay(pdMS_TO_TICKS(EPD_RECHARGE_MS));
+            printf("[EPD Driver] 纯载波回血 %dms (%d/%d)...\n",
+                   EPD_RECHARGE_MS, i + 1, s_packet_count);
         }
     }
 
