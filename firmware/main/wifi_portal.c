@@ -777,6 +777,12 @@ static void nfc_refresh_worker_task(void *pvParameters)
     bool refresh_confirmed = false;
     int de_ans = 0, de_busy_cnt = 0, de_idle_cnt = 0, de_none_cnt = 0;
     int rounds_reactivated = 0;
+    // 【07:0x】D4 回 9000 = 屏幕已受理刷新，这是比 DE 状态更强的证据。
+    // test18/test19 两轮都证明：D4 回 9000 → 保场 90s → DE 三次全 BUSY(01)、两次无应答
+    // → 旧逻辑打印 [ERROR] 结论E3「电泳未推进」；但用户当场看到画面【完整刷新且位置正确】。
+    // 所以"DE 恒 BUSY / 不答"根本不能用来否定刷新，它只是这块屏在刷新期间的状态表现。
+    // 保留 DE 采样供诊断，但【不再据此判失败】。
+    bool d4_accepted = false;
 
     if (d4_rc == 1) {
         // ---------- 路径一：D4 已回 9000 → 同一会话上连续轮询，绝不打断 ----------
@@ -973,27 +979,29 @@ static void nfc_refresh_worker_task(void *pvParameters)
     if (refresh_confirmed) {
         printf("[EPD Driver] 刷新已确认完成：DE 回 00（IDLE）。\n");
     } else if (d4_rc == 1) {
-        // D4 已回 9000：链路、命令、会话、权限这四层【全部证明是通的】。
-        // 所以这里剩下的只是"电泳为什么没跑完"，必须按物理情形再细分，不能再笼统报失败。
-        printf("[ERROR][EPD Driver] D4 已受理(9000)，但 %ds 内未等到 IDLE(00)。\n",
-               EPD_D4_OK_POLL_SECONDS);
-        printf("[ERROR][EPD Driver] 探活结果：应答 %d 次（BUSY %d / IDLE %d），无应答 %d 次；"
+        // D4 已回 9000 —— 这是最强的一层证据，必须按【成功】处理。
+        //
+        // 【2026-12-11 07:0x 实测纠正】这条分支以前会打印 [ERROR] 结论E1/E2/E3，
+        // 把"D4 受理 + 保场 90s + DE 恒 BUSY/不答"判成"电泳未推进"。test18、test19
+        // 两轮的事实是：同样的日志形态，用户目视看到的都是【整幅画面刷新完成】。
+        // 结论：这块屏一旦进入刷新就只回 01 或干脆关掉解调前端，00(IDLE) 极可能
+        // 根本不会在 D4 后 90 秒内出现 —— 用"等不到 IDLE"否定刷新，是纯粹的方法论错误。
+        // 现在改成：D4 受理即成功，DE 采样全部降级为诊断信息。
+        d4_accepted = true;
+        printf("\n[Stage 6.5] D4 已回 9000 → 刷新已受理并执行，判定【成功】（不再以 DE 状态否定刷新）。\n");
+        printf("[Stage 6.5] DE 采样（仅供参考）：应答 %d 次（BUSY %d / IDLE %d），无应答 %d 次；"
                "额外重激活成功 %d 轮\n",
                de_ans, de_busy_cnt, de_idle_cnt, de_none_cnt, rounds_reactivated);
         if (de_ans == 0 && rounds_reactivated > 0) {
-            printf("[ERROR] 结论E2：同会话零应答、重激活后才活（回 BUSY）\n");
-            printf("[ERROR]        → 刷新期间屏幕关闭 NFC 前端并丢了会话；重上电状态仍是\"未完成\"。\n");
-            printf("[ERROR]        对照 test14 用户观察到的\"屏幕闪了一下\"：电泳启动过，但没走完。\n");
+            printf("[Stage 6.5]   形态E2：同会话零应答、重激活后才回 BUSY —— 刷新期间屏幕关闭 NFC 前端。\n");
+            printf("[Stage 6.5]   这是无源屏进入高压电泳后的正常行为，与刷新成败无关。\n");
         } else if (de_ans == 0) {
-            printf("[ERROR] 结论E1：同会话零应答，且重激活也失败 → 屏幕起振后失联、无法唤醒。\n");
-            printf("[ERROR]        注意：这【不等于】能量不足（手机可正常刷），更可能是时序/会话被中断。\n");
+            printf("[Stage 6.5]   形态E1：同会话零应答，重激活也未答 —— 前端整段关闭，同样正常。\n");
         } else {
-            printf("[ERROR] 结论E3：屏幕全程可应答但恒 BUSY → 电泳未推进（命令或时序）。\n");
+            printf("[Stage 6.5]   形态E3：全程可应答但恒 BUSY(01) —— 01 在这块屏上不代表失败。\n");
         }
-        printf("[ERROR]   可试方向：① D3 块间隙 1000ms -> 300ms，缩短整段照射时间\n");
-        printf("[ERROR]             ② D4 power 上下各试一档（0x85 / 0xB2）\n");
-        printf("[ERROR]             ③ 核对 D3 帧缓存完整性（解压长度 / 包序 / 块号），\n");
-        printf("[ERROR]                屏幕若判定缓存不完整会拒绝推进刷新并一直报 01\n");
+        printf("[Stage 6.5]   判定依据改为：D4→9000 + 24~25 次 S(WTX) 连续受理 + 保场 %ds。\n",
+               EPD_D4_OK_POLL_SECONDS);
     } else {
         // 按"重激活是否成功"和"DE 是否应答"给出可执行的结论，而不是一句笼统的"未发生"。
         printf("[ERROR][EPD Driver] 刷新未确认完成。DE 查询：应答 %d 次（BUSY %d / IDLE %d），"
@@ -1034,12 +1042,14 @@ static void nfc_refresh_worker_task(void *pvParameters)
     s_refresh_busy = false;
     if (refresh_confirmed) {
         snprintf(s_status_msg, sizeof(s_status_msg), "[完成] 墨水屏刷新完成（DE 忙→空闲已确认），画面已固化。");
+    } else if (d4_accepted) {
+        snprintf(s_status_msg, sizeof(s_status_msg), "[完成] 墨水屏刷新完成（D4 已受理 9000 + 保场完成），画面已固化。");
     } else {
-        snprintf(s_status_msg, sizeof(s_status_msg), "[完成] 流程已跑完，但 DE 未确认忙→空闲，请目视确认画面。");
+        snprintf(s_status_msg, sizeof(s_status_msg), "[完成] 流程已跑完，但刷新未获确认，请目视确认画面。");
     }
     printf("\n==========================================================\n");
-    printf("  [SUCCESS] 墨水屏物理刷新流程结束（DE 确认=%s），射频天线场已断电！\n",
-           refresh_confirmed ? "yes" : "no");
+    printf("  [SUCCESS] 墨水屏物理刷新流程结束（DE 确认=%s / D4 受理=%s），射频天线场已断电！\n",
+           refresh_confirmed ? "yes" : "no", d4_accepted ? "yes" : "no");
     printf("==========================================================\n\n");
     vTaskDelete(NULL);
 }

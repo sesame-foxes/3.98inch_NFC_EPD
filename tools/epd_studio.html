@@ -320,8 +320,8 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
           <div class="tune-row">
             <span class="tune-lbl">屏幕型号</span>
             <select id="s_panel" class="rot-select" onchange="onPanelTypeChange()">
-              <option value="A1" selected>A1 屏（直通 · 画面正常）</option>
-              <option value="A0">A0 屏（隔行映射 · 修正错乱）</option>
+              <option value="A0" selected>A0 屏（隔行映射 · 实测正确）</option>
+              <option value="A1">A1 屏（直通 · 实测压成半幅）</option>
             </select>
           </div>
           <div class="tune-row">
@@ -430,7 +430,10 @@ const ATKINSON_OFFSETS = [
 
 // 核心画布与参数状态
 let g_screen_rot = 1; // 0: 横屏0°, 1: 竖屏90° (默认), 2: 倒置横屏180°, 3: 反向竖屏270°
-let g_panel_type = 'A1'; // 屏幕型号: 'A0' 隔行半屏映射, 'A1' 直通 (默认A1保持原行为)
+let g_panel_type = 'A0'; // 屏幕型号: 'A0' 隔行半屏映射（本批屏实测正确）, 'A1' 直通
+                         // 【2026-12-11 07:0x 实测定论】这块 3.98" 552x768 四色屏刷 A1 会被
+                         // 压成半幅并重复（两场扫描：偶场 276 行 + 奇场 276 行，直通时上下两半
+                         // 各被压进一场）。A0 才是正确档位，已改为默认。
 let g_W = 552;
 let g_H = 768;
 
