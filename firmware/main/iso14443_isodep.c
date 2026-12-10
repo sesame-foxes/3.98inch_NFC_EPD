@@ -16,6 +16,12 @@ static bool s_saw_wtx = false;   // 最近一次 transceive 是否收到过 S(WT
 // 彻底失步多半就发生在这条路径上。取 253 可让绝大部分 D3 包单帧发完，同时严格不超 FSD。
 #define MAX_TX_INF 253
 
+// S(WTX) 应答的最大次数。参考实现是 50（它的屏很快回 9000，用不到这么多）。
+// monitor_test13 实测：屏幕在 D4 之后连续申请了 80 次延时仍在继续，
+// 说明这块屏的刷新时长确实可能以分钟计。360 次 × 500ms 窗口 ≈ 180 秒，
+// 足够覆盖一次完整的电泳刷新；若届时仍未给出最终状态字，就是真的卡死了。
+#define ISODEP_MAX_WTX 360
+
 void isodep_reset_block_number(void) {
     s_block_number = 0;
 }
@@ -277,12 +283,25 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
             // （逐个应答），直到它给出 I-block，或者真的静默满一个完整窗口。
             if ((rx_frame[0] & 0xF7) == 0xF2) {
                 s_saw_wtx = true;   // 屏幕确认收到命令并声明进入处理/刷新
-                if (++wtx_count > 80) return ISODEP_RC_WTX_OVERFLOW;
+                if (++wtx_count > ISODEP_MAX_WTX) return ISODEP_RC_WTX_OVERFLOW;
 
                 uint8_t wtxm = (rx_len >= 2) ? (uint8_t)(rx_frame[1] & 0x3F) : 1;
-                // S(WTX) response 的 PCB 必须是 0xFA：b7b6=11( S-block )，b5b4=11(WTX)，
-                // b3=1 表示应答。0xF2 是请求 —— 旧代码回 0xF2 等于反手向屏幕要时间。
-                uint8_t wtx_resp[2] = { 0xFA, wtxm };
+                // 【2026-12-11 05:5x 关键修正：WTX 应答必须回 0xF2，不是 0xFA】
+                //
+                // 上一轮我按 ISO14443-4 条文把应答从 0xF2 改成 0xFA（b3=1 表示 response），
+                // monitor_test13 的实测把这条改了回来：
+                //   S(WTX) #1 -> 回 0xFA -> 500ms 内屏幕【完全沉默】
+                //   -> 发 R(NAK)(0xB2) -> 屏幕【立刻】重发 S(WTX) #2
+                // 连续 80 次都是这个节奏，一次例外都没有。
+                // 也就是说：屏幕认 0xB2（b3=0 的 R-block），却不认 0xFA（b3=1）。
+                // 它对 b3 这一位是敏感的 —— 收到 b3=1 就当作"未定义/非法 S-block"丢弃，
+                // 于是永远等不到合法应答，只能靠我们的 R(NAK) 把它的 WTX 逼出来重发。
+                //
+                // 对照参考实现 iso_dep.py：encode() 里 WTX 恒为 pcb=0xf2，且它用的正是
+                // 这块屏、这套协议，能刷成功；它的 decode() 用 pcb & 0xf7 == 0xf2 判断，
+                // 掩码把 b3 忽略掉 —— 作者显然知道真机实现并不严格区分这一位。
+                // 教科书条文在这里让位于实测：回 0xF2。
+                uint8_t wtx_resp[2] = { 0xF2, wtxm };
 
                 // 【2026-12-11 05:4x 关键修正：短窗口 + R(NAK) 敲门】
                 // 对照 huawei-epd-pn532 的 iso_dep.py：
@@ -300,20 +319,23 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                 const uint8_t *next_tx = wtx_resp;
                 int next_tx_len = 2;
 
-                printf("[ISODEP] S(WTX) #%d: panel asked WTXM=%d -> replying 0xFA, window=%lums\n",
+                printf("[ISODEP] S(WTX) #%d: panel asked WTXM=%d -> replying 0xF2, window=%lums\n",
                        wtx_count, wtxm, (unsigned long)wtx_win_ms);
 
                 for (;;) {
                     uint8_t after[264];
                     int after_len = pn5180_transceive_rf(next_tx, next_tx_len, after, sizeof(after), wtx_win_ms);
 
-                    if (after_len >= 1 && (after[0] & 0xF7) == 0xF2) {
+                    // 只把 b3=0 的 0xF2 当作"屏幕再次申请延时"。
+                    // 0xFA 是应答语义（b3=1），若屏幕真把它回传过来，不能当请求继续循环，
+                    // 否则会陷入"我应答 / 它回传"的自激死循环。
+                    if (after_len >= 1 && (after[0] & 0xF7) == 0xF2 && (after[0] & 0x08) == 0) {
                         // 屏幕再次申请延时：完全合规，继续给时间。
                         // 期间绝对不能发新的 I-block（也不许重发 D4），否则屏幕判协议错。
-                        if (++wtx_count > 80) return ISODEP_RC_WTX_OVERFLOW;
+                        if (++wtx_count > ISODEP_MAX_WTX) return ISODEP_RC_WTX_OVERFLOW;
                         wtxm = (after_len >= 2) ? (uint8_t)(after[1] & 0x3F) : 1;
                         wtx_resp[1] = wtxm;
-                        printf("[ISODEP]   S(WTX) #%d again: WTXM=%d -> reply 0xFA\n", wtx_count, wtxm);
+                        printf("[ISODEP]   S(WTX) #%d again: WTXM=%d -> reply 0xF2\n", wtx_count, wtxm);
                         next_tx = wtx_resp;
                         next_tx_len = 2;
                         rnak_tries = 0;
