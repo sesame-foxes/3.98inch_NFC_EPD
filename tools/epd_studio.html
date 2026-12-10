@@ -1421,15 +1421,22 @@ function pollRefreshProgress() {
           clearInterval(timer);
           g_is_refreshing = false;
           progFill.style.background = '#e53e3e';
-          progStatus.textContent = '[错误] 刷屏出错: ' + data.error;
+          // data.error 是布尔值，真正的原因在 data.status 里（固件已写入具体失败原因）
+          progStatus.textContent = '[错误] ' + (data.status || '刷屏出错，请查看串口日志');
           return;
         }
 
         if (data.done) {
           clearInterval(timer);
           g_is_refreshing = false;
-          progFill.style.background = '#10b981';
-          progStatus.textContent = '[完成] 刷新大功告成！画面已固化，射频天线场已安全断电。';
+          // 【不要硬编码成功文案】固件会用 data.status 如实区分两种结局：
+          //   "DE 忙→空闲已确认"  -> 真的刷完了
+          //   "DE 未确认忙→空闲"  -> 流程跑完但屏幕没报刷新，必须目视确认
+          // 之前这里无条件覆盖成"刷新大功告成"，把关键信息抹掉了。
+          const finalStatus = data.status || '刷新流程结束';
+          const unconfirmed = finalStatus.indexOf('未确认') >= 0;
+          progFill.style.background = unconfirmed ? '#f59e0b' : '#10b981';
+          progStatus.textContent = finalStatus;
         }
       }
     } catch (e) {
