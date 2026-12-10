@@ -715,9 +715,13 @@ static void nfc_refresh_worker_task(void *pvParameters)
     //   出现 00(IDLE)        -> 刷新其实在几秒内就走完了，画面没变是另一回事（帧缓存/映射）
     // 这一条读数直接决定下一步是"改能量时序"还是"改帧缓存/映射"，不再靠猜。
     if (d4_rc == 1) {
-        printf("\n[Stage 5.1] 锁定闪屏瞬间：200ms 粒度连探 3 秒（起点＝D4 刚回 9000）...\n");
+        printf("\n[Stage 5.1] 锁定闪屏瞬间：200ms 粒度连探 1 秒（起点＝D4 刚回 9000）...\n");
         int f_alive = 0, f_mute = 0, f_first_mute_ms = -1;
-        for (int i = 0; i < 15; i++) {
+        // 【07:2x 15 次(3s) -> 5 次(1s)】这段的诊断结论已经稳定两轮了：
+        // +200ms 就首次失联（屏幕回完 9000 当场关闭解调前端，关前端是刷新的第一步）。
+        // 结论不会再变，采样缩到 1 秒足够区分"当场失联"与"先应答后失联"两种情况，
+        // 其余 2 秒纯属白等 —— 而用户实测整幅刷新只需要 35 秒，每一秒都在账上。
+        for (int i = 0; i < 5; i++) {
             uint8_t st = 0xFF;
             uint16_t agc = pn5180_get_agc();
             int off_ms = (i + 1) * 200;
@@ -742,7 +746,7 @@ static void nfc_refresh_worker_task(void *pvParameters)
             printf("[Stage 5.1]   判定：先能应答、%dms 后失联 —— 刷新跑了一小段后中断（能量/时序）。\n",
                    f_first_mute_ms);
         } else {
-            printf("[Stage 5.1]   判定：3 秒内全程可应答 —— 刷新期间前端没关，问题不在会话。\n");
+            printf("[Stage 5.1]   判定：1 秒内全程可应答 —— 刷新期间前端没关，问题不在会话。\n");
         }
     }
 
