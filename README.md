@@ -218,7 +218,7 @@ flowchart LR
 ### 途径三：ESP-IDF 源码开发与二次编译
 
 - **工具链要求**：ESP-IDF v5.x / v6.x（已在 ESP-IDF v6.1.0 编译验证；`sdkconfig.defaults` 已预设 esp32c3 目标及 160MHz 主频配置）
-- **免环境云端编译 (GitHub Actions)**：本项目自带 `.github/workflows/build-firmware.yml`，把代码上传到 GitHub 后会自动用官方 `espressif/idf:v6.1` 镜像编译。在 Actions 页面下载 `esp32c3-epd-nfc-firmware` 产物，解压得到 `bootloader.bin` / `partition-table.bin` / `pn5180_epd_driver.bin` 和烧录脚本，运行 `flash_firmware.py` 即可。
+- **免环境云端编译 (GitHub Actions)**：本项目自带 `.github/workflows/build-firmware.yml`，把代码上传到 GitHub 后会自动用官方 `espressif/idf:v6.1` 镜像编译（工作流中已通过 `source $IDF_PATH/export.sh` 加载环境，无需本地安装工具链）。在 Actions 页面下载 `esp32c3-epd-nfc-firmware` 产物，解压得到 `bootloader.bin` / `partition-table.bin` / `pn5180_epd_driver.bin` 和烧录脚本，运行 `flash_firmware.py` 即可。
 - **编译与烧录命令**：
   ```bash
   cd firmware

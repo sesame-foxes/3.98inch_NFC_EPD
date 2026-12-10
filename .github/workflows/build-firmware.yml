@@ -11,6 +11,11 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:v6.1
+    defaults:
+      run:
+        shell: bash
+    env:
+      IDF_PATH: /opt/esp/idf
 
     steps:
       - name: Checkout repository
@@ -18,11 +23,15 @@ jobs:
 
       - name: Select ESP32-C3 target
         working-directory: firmware
-        run: idf.py set-target esp32c3
+        run: |
+          source $IDF_PATH/export.sh
+          idf.py set-target esp32c3
 
       - name: Build firmware
         working-directory: firmware
-        run: idf.py build
+        run: |
+          source $IDF_PATH/export.sh
+          idf.py build
 
       - name: Collect binaries
         run: |
