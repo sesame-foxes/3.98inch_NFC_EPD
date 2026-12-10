@@ -8,14 +8,25 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # 结果日志里又出现了一次"二次 D4"，把当轮结论的可信度污染了。
 # 固件启动时直接打印 commit，一眼就能确认烧的是哪一版，不再靠猜。
 # git 不可用时（例如源码包分发）退化为 "unknown"，绝不因此中断构建。
+#
+# 【2026-12-11 07:3x 修正：CI 里打印的是 unknown】
+# GitHub Actions 的容器内 git 会因目录所有权不同而报 "dubious ownership"，
+# execute_process 的 ERROR_QUIET 把它吞掉后哈希就是空的 —— 于是旧固件与
+# 新固件在日志里长得一样，版本标识形同虚设。三条来源依次兜底：
+#   1) git（显式 safe.directory，绕过 dubious ownership）
+#   2) GITHUB_SHA（Actions 一定注入，取前 7 位）
+#   3) unknown
 execute_process(
-    COMMAND git rev-parse --short HEAD
+    COMMAND git -c safe.directory=* rev-parse --short=7 HEAD
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     OUTPUT_VARIABLE FW_GIT_HASH
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET)
+if(NOT FW_GIT_HASH AND DEFINED ENV{GITHUB_SHA} AND NOT "$ENV{GITHUB_SHA}" STREQUAL "")
+    string(SUBSTRING "$ENV{GITHUB_SHA}" 0 7 FW_GIT_HASH)
+endif()
 execute_process(
-    COMMAND git status --porcelain --untracked-files=no
+    COMMAND git -c safe.directory=* status --porcelain --untracked-files=no
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     OUTPUT_VARIABLE FW_GIT_DIRTY
     OUTPUT_STRIP_TRAILING_WHITESPACE
