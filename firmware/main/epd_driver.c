@@ -31,6 +31,12 @@ bool epd_read_identity(epd_panel_info_t *info) {
     memset(info, 0, sizeof(*info));
     info->top_down = true; // Default
 
+    // 打印完整 TLV：A0/A1 屏的 0xA0(几何配置)、0xA1(扫描配置) 字节不同，
+    // 是判断"这块屏到底是不是我们适配过的那一版"的唯一现场依据。
+    printf("[EPD Driver] D1 TLV (%d bytes):", payload_len);
+    for (int i = 0; i < payload_len; i++) printf(" %02X", resp[i]);
+    printf("\n");
+
     while (offset + 2 <= payload_len) {
         uint8_t tag = resp[offset++];
         uint8_t tag_len = resp[offset++];
@@ -47,9 +53,9 @@ bool epd_read_identity(epd_panel_info_t *info) {
         offset += tag_len;
     }
 
-    printf("[EPD Driver] D1 Identity: Scan Direction = %s (0x%02X)\n",
+    printf("[EPD Driver] D1 Identity: Scan Direction = %s (0x%02X), A0 geometry[0]=0x%02X\n",
            info->top_down ? "TopDown (01)" : "BottomUp (00)",
-           info->a1_scan[0]);
+           info->a1_scan[0], info->a0_geom[0]);
     return true;
 }
 
@@ -138,38 +144,46 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
         0x00
     };
 
-    printf("[EPD Driver] Sending D4 Refresh Command (PowerMs=%d, Mode=%s)...\n",
+    printf("[EPD Driver] Sending D4 Refresh Command (Precharge=%dms, Mode=%s)...\n",
            power_ms, official_check ? "Official Check (0x00)" : "Fast Mode (0x80)");
 
     uint8_t resp[32];
-    uint32_t timeout = official_check ? 30000 : 5000;
+    // 权威实现把 D4 超时设为 powerMs + 5000：屏幕要先完成内部上电预充才会回 9000。
+    uint32_t timeout = (uint32_t)power_ms + 5000;
     int attempt = 0;
     uint16_t final_sw = 0;
 
     while (attempt < 3) {
         attempt++;
-        int len = isodep_transceive(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout);
+        int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, true);
+
+        if (len == ISODEP_RC_WTX_ACCEPTED) {
+            // 屏幕回 S(WTX) = 命令已被收下、正在进入高压刷新，后续会停止 APDU 应答。
+            // 这是预期行为；是否真正刷出来由 Stage 6 之后的 DE 忙状态确认。
+            printf("[EPD Driver] D4 accepted (S(WTX) received, screen entering HV refresh).\n");
+            final_sw = 0x9000;
+            break;
+        }
+
         if (len < 2) {
-            // D4 触发高压电泳后，屏幕回 S(WTX) 表示命令已收下并进入刷新，
-            // 随后电荷泵升压期间会停止 APDU 应答——这是预期行为，不应死等 9000。
-            // 收到过 WTX 即视为 D4 已被接受，交由 Stage6 纯载波护航 + DE 查询确认完成。
-            if (isodep_last_saw_wtx()) {
-                printf("[EPD Driver] D4 accepted (S(WTX) received, screen entering HV refresh). Proceeding to escort.\n");
-                final_sw = 0x9000;
-                break;
-            }
-            printf("[EPD Driver] D4 transceive failed on attempt %d\n", attempt);
+            printf("[EPD Driver] D4 transceive failed on attempt %d (rc=%d)\n", attempt, len);
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
+
         final_sw = ((uint16_t)resp[len - 2] << 8) | resp[len - 1];
         if (final_sw == 0x9000) {
+            printf("[EPD Driver] D4 accepted (SW=9000, panel precharging %dms).\n", power_ms);
             break;
         }
-        if (final_sw == 0x6986) {
-            printf("[EPD Driver] Screen reported 6986 (Busy refreshing), retrying D4 (%d/3)...\n", attempt);
-            vTaskDelay(pdMS_TO_TICKS(1000));
+        if (final_sw == 0x6986 || final_sw == 0x68C6) {
+            printf("[EPD Driver] Screen reported %04X (Busy refreshing), retrying D4 (%d/3)...\n", final_sw, attempt);
+            vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
+        }
+        if (final_sw == 0x6985 || final_sw == 0x6982) {
+            printf("[EPD Driver] D4 rejected: security state lost (SW=%04X). Session must be rebuilt.\n", final_sw);
+            return false;
         }
         break;
     }
@@ -180,6 +194,17 @@ bool epd_trigger_refresh(uint16_t power_ms, bool official_check) {
     }
 
     printf("[EPD Driver] D4 Refresh Command Accepted (SW=9000)!\n");
+    return true;
+}
+
+bool epd_query_de(uint8_t *status) {
+    uint8_t resp[16];
+    int len = isodep_transceive(CMD_DE, sizeof(CMD_DE), resp, sizeof(resp), 1500);
+    if (len < 3) return false;
+    uint16_t sw = ((uint16_t)resp[len - 2] << 8) | resp[len - 1];
+    if (sw != 0x9000) return false;
+    if (resp[0] != 0x00 && resp[0] != 0x01) return false;
+    if (status) *status = resp[0];
     return true;
 }
 

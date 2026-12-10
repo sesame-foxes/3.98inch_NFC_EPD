@@ -204,7 +204,14 @@ int pn5180_transceive_rf(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t r
     }
 
     uint16_t len = (uint16_t)(rx_status & 0x1FF);
-    if (len == 0) return 0;
+    if (len == 0) {
+        // 现场诊断：IRQ_RX 已置位却读出 0 长度，说明屏幕确实回了波形但被 PN5180 判为
+        // 无效帧（CRC/帧格式/冲突错误位会把整帧丢弃）。这类失败以前被混记为 TIMEOUT，
+        // 是"A0 屏偶发丢应答"最可疑的物理层来源，务必把 rx_status 原始值打出来。
+        printf("[PN5180] RX frame discarded: rx_status=0x%08lx irq=0x%08lx agc=%u\n",
+               (unsigned long)rx_status, (unsigned long)irq_status, pn5180_get_agc());
+        return 0;
+    }
     if (len > rx_max_len) len = rx_max_len;
 
     if (!pn5180_read_data(len, rx)) {

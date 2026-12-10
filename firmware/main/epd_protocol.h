@@ -9,17 +9,27 @@ extern "C" {
 
 #define MAX_EPD_PACKETS 480
 
-// D3 pacing: qpoll-lite sends packets back-to-back, gated by the panel's ISO-DEP
-// response. Keep a small carrier-recharge gap for PN5180 field-powered panels.
+// D3 pacing: 权威实现（qpoll-lite / eink-qpoll-flash PanelProtocol.java）在分包之间
+// 只依赖屏幕自己的 ISO-DEP 应答做节流，不插长暂停。这里保留毫秒级间隔用于无源屏储能，
+// 但严禁插入超过 FWT 的无调制间隙。
 #define EPD_D3_SUBPACKET_GAP_MS 25
 #define EPD_D3_BLOCK_GAP_MS     60
-// 每传输 N 个分包插入一次纯载波回血，避免无源屏储能电容耗尽
-#define EPD_RECHARGE_EVERY_N    32
-#define EPD_RECHARGE_MS         500
 
-// D4 escort: pure-carrier hold after the refresh command.
-#define EPD_ESCORT_HOLD_SECONDS          22
-#define EPD_ESCORT_PURE_CARRIER_SECONDS  35
+// 【已废弃】周期性 500ms 纯载波回血：
+// 实测 A0 屏在第 32 包回血后立刻 rx_len=0(TIMEOUT) 且块号停摆（AGC 正常，非欠压），
+// 说明屏幕在无调制间隙超过 FWT 后已丢弃 ISO-DEP 接收状态。
+// 储能由毫秒级分包间隔已足够，故彻底移除（不要再打开）。
+// #define EPD_RECHARGE_EVERY_N 32
+// #define EPD_RECHARGE_MS      500
+
+// D4 上电等待（屏幕内部高压泵预充脉宽，单位 100ms）。
+// 权威实现默认 6000ms，可调 100~12700ms；耦合偏弱（AGC>190）的屏必须给足，
+// 否则刷新会中途掉电、画面不动。
+#define EPD_D4_POWER_MS 6000
+
+// D4 之后的高压电泳护航时长（纯载波零调制，保护升压泵不被 ASK 切波打垮）
+#define EPD_ESCORT_HOLD_SECONDS          30
+#define EPD_ESCORT_PURE_CARRIER_SECONDS  30
 
 typedef struct {
     uint8_t block;
@@ -44,6 +54,7 @@ bool epd_read_identity(epd_panel_info_t *info);
 bool epd_authenticate(void);
 bool epd_transfer_packets(const epd_packet_t *packets, int count);
 bool epd_trigger_refresh(uint16_t power_ms, bool official_check);
+bool epd_query_de(uint8_t *status);      // DE 忙状态查询：true=响应有效, status 1=忙 0=空闲
 bool epd_hold_and_keepalive(int hold_seconds);
 bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb);
 void epd_safe_shutdown(void);

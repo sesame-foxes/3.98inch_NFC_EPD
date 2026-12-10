@@ -125,6 +125,79 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
     }
 }
 
+/* ----------------- NFC 会话管理（寻卡 / RATS / 身份 / PIN / 失步重建） ----------------- */
+// 单包应答超时：正常应答只有数十毫秒，绝不能用 4s/6s 去"死等"——
+// 旧逻辑一个包卡住就是 10 次 × 4s = 40s，用户看到的就是"卡死不刷新"。
+#define EPD_PKT_TIMEOUT_MS        1200
+#define EPD_PKT_TIMEOUT_LAST_MS   2000
+#define EPD_PKT_ATTEMPTS          3
+#define EPD_MAX_SESSION_RECOVER   6
+#define EPD_RECOVER_POLL_TRIES    20
+
+static bool nfc_poll_card(uint8_t *uid, uint8_t *sak, int max_polls)
+{
+    pn5180_rf_field_on();
+    vTaskDelay(pdMS_TO_TICKS(150));
+
+    for (int i = 0; i < max_polls; i++) {
+        if (iso14443a_poll_and_activate(uid, sak)) return true;
+        if (i % 6 == 5) {
+            pn5180_rf_field_off();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            pn5180_rf_field_on();
+            vTaskDelay(pdMS_TO_TICKS(150));
+        }
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+    return false;
+}
+
+// RATS + D1 身份 + D8/PIN 认证。任何一步失败都视为"会话未建立"。
+static bool nfc_session_open(epd_panel_info_t *info)
+{
+    uint8_t ats[32];
+    int ats_len = 0;
+    if (!isodep_rats(ats, &ats_len)) {
+        printf("[NFC Session] RATS 握手失败！\n");
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    if (!epd_read_identity(info)) {
+        printf("[NFC Session] D1 读取屏幕参数失败！\n");
+        return false;
+    }
+    if (!epd_authenticate()) {
+        printf("[NFC Session] D8/PIN 认证失败！\n");
+        return false;
+    }
+    return true;
+}
+
+// 会话失步（屏幕丢应答 / 回 6986 / 内部复位）后的重建：
+// 销毁 ISO-DEP 会话 → 断场复场 → 重新寻卡 → 重新 RATS/D1/D8。
+static bool nfc_session_recover(epd_panel_info_t *info, int idx)
+{
+    printf("\n[NFC Recover] 会话失步，正在销毁旧 ISO-DEP 会话并重新激活 (%d/%d)...\n",
+           idx, EPD_MAX_SESSION_RECOVER);
+
+    isodep_deselect_and_halt();
+    pn5180_rf_field_off();
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    uint8_t uid[4] = {0};
+    uint8_t sak = 0;
+    if (!nfc_poll_card(uid, &sak, EPD_RECOVER_POLL_TRIES)) {
+        printf("[NFC Recover] 重新寻卡失败：屏幕可能已离开天线。\n");
+        return false;
+    }
+    printf("  [Recover] 重新识别成功 UID %02X %02X %02X %02X (AGC=%u)，纯载波预充 800ms...\n",
+           uid[0], uid[1], uid[2], uid[3], pn5180_get_agc());
+    vTaskDelay(pdMS_TO_TICKS(800));
+
+    return nfc_session_open(info);
+}
+
 /* ----------------- NFC 物理电泳单次刷屏后台任务 (纯 RAM 内存零拷贝直传) ----------------- */
 static void nfc_refresh_worker_task(void *pvParameters)
 {
@@ -145,38 +218,10 @@ static void nfc_refresh_worker_task(void *pvParameters)
     snprintf(s_status_msg, sizeof(s_status_msg), "正在寻卡 (请确保墨水屏平放在 NFC 天线正中)...");
     s_progress_percent = 25;
 
-    pn5180_rf_field_on();
-    vTaskDelay(pdMS_TO_TICKS(150));
-
     uint8_t uid[4] = {0};
     uint8_t sak = 0;
-    int poll_count = 0;
-    bool card_found = false;
-
-    // 寻找无源墨水屏卡片
-    while (poll_count < 60) {
-        uint16_t agc = pn5180_get_agc();
-        if (iso14443a_poll_and_activate(uid, &sak)) {
-            printf("  [OK] 成功识别被动 NFC 标签！UID: %02X %02X %02X %02X (SAK=0x%02X, AGC=%d)\n",
-                   uid[0], uid[1], uid[2], uid[3], sak, agc);
-            card_found = true;
-            break;
-        }
-        poll_count++;
-        if (poll_count % 4 == 0) {
-            printf("  寻卡等待中... (当前 AGC=%d, 推荐贴合度 ~130-160)\n", agc);
-        }
-        if (poll_count % 6 == 5) {
-            pn5180_rf_field_off();
-            vTaskDelay(pdMS_TO_TICKS(50));
-            pn5180_rf_field_on();
-            vTaskDelay(pdMS_TO_TICKS(150));
-        }
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-
-    if (!card_found) {
-        printf("[WARN][NFC Escort] 30秒内未检测到墨水屏，已取消本次刷屏。\n");
+    if (!nfc_poll_card(uid, &sak, 60)) {
+        printf("[WARN][NFC Escort] 18秒内未检测到墨水屏，已取消本次刷屏。\n");
         snprintf(s_status_msg, sizeof(s_status_msg), "寻卡超时，未检测到 3.98 寸墨水屏！");
         s_refresh_error = true;
         s_refresh_busy = false;
@@ -184,6 +229,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
         vTaskDelete(NULL);
         return;
     }
+    printf("  [OK] 成功识别被动 NFC 标签！UID: %02X %02X %02X %02X (SAK=0x%02X, AGC=%d)\n",
+           uid[0], uid[1], uid[2], uid[3], sak, pn5180_get_agc());
 
     // Stage 2: Precharge Rail (2000ms)
     printf("\n[Stage 2/6] 纯载波预充电 3.3V 储能电容母线 (2000ms)...\n");
@@ -196,23 +243,10 @@ static void nfc_refresh_worker_task(void *pvParameters)
     snprintf(s_status_msg, sizeof(s_status_msg), "建立 ISO-DEP 传输通道并校验安全 PIN 码...");
     s_progress_percent = 40;
 
-    uint8_t ats[32];
-    int ats_len = 0;
-    if (!isodep_rats(ats, &ats_len)) {
-        printf("[ERROR] RATS 握手失败！\n");
-        snprintf(s_status_msg, sizeof(s_status_msg), "ISO-DEP (RATS) 握手失败！");
-        s_refresh_error = true;
-        s_refresh_busy = false;
-        pn5180_rf_field_off();
-        vTaskDelete(NULL);
-        return;
-    }
-    vTaskDelay(pdMS_TO_TICKS(30));
-
     epd_panel_info_t info;
-    if (!epd_read_identity(&info) || !epd_authenticate()) {
-        printf("[ERROR] 读取屏幕参数或 PIN 认证失败！\n");
-        snprintf(s_status_msg, sizeof(s_status_msg), "读取屏幕参数或 PIN 认证失败！");
+    if (!nfc_session_open(&info)) {
+        printf("[ERROR] 建立 ISO-DEP 会话失败（RATS / D1 / PIN）！\n");
+        snprintf(s_status_msg, sizeof(s_status_msg), "建立 ISO-DEP 会话失败（RATS / D1 / PIN）！");
         s_refresh_error = true;
         s_refresh_busy = false;
         pn5180_rf_field_off();
@@ -221,72 +255,100 @@ static void nfc_refresh_worker_task(void *pvParameters)
     }
 
     // Stage 4: Transmitting Packets directly from RAM buffer
+    // 逐包发送；任何一包重试耗尽或屏幕回状态错误 → 重建会话并把整幅图从第 0 包重传
+    // （屏幕一旦在传输中复位，帧缓存内容已不可信，续传只会刷出残缺画面）。
     printf("\n[Stage 4/6] 正在传输 %d 个 RAM 内存压缩 D3 点阵包...\n", s_packet_count);
     snprintf(s_status_msg, sizeof(s_status_msg), "正在下发压缩点阵分包 (0/%d)...", s_packet_count);
     s_progress_percent = 45;
 
+    int pkt_index = 0;
     int ram_off = 0;
+    int recoveries = 0;
+    uint8_t resp[32];
+    bool fatal = false;
 
-    for (int i = 0; i < s_packet_count; i++) {
+    while (pkt_index < s_packet_count) {
         if (ram_off + 7 > s_total_wire_bytes) {
-            printf("\n[ERROR] RAM 分包 [%d] 偏移越界！\n", i + 1);
+            printf("\n[ERROR] RAM 分包 [%d] 偏移越界！\n", pkt_index + 1);
             snprintf(s_status_msg, sizeof(s_status_msg), "RAM 分包偏移越界！");
-            s_refresh_error = true;
-            s_refresh_busy = false;
-            pn5180_rf_field_off();
-            vTaskDelete(NULL);
-            return;
+            fatal = true;
+            break;
         }
 
         const uint8_t *pkt_ptr = &s_epd_ram_buf[ram_off];
         bool is_last_in_block = (pkt_ptr[3] == 1);
         int pkt_len = 5 + pkt_ptr[4];
         if (pkt_len > 260 || pkt_len < 7 || (ram_off + pkt_len) > s_total_wire_bytes) {
-            printf("\n[ERROR] 分包 [%d] 长度非法 (%d)！\n", i + 1, pkt_len);
+            printf("\n[ERROR] 分包 [%d] 长度非法 (%d)！\n", pkt_index + 1, pkt_len);
             snprintf(s_status_msg, sizeof(s_status_msg), "分包长度非法 (%d)！", pkt_len);
-            s_refresh_error = true;
-            s_refresh_busy = false;
-            pn5180_rf_field_off();
-            vTaskDelete(NULL);
-            return;
+            fatal = true;
+            break;
         }
-        ram_off += pkt_len;
 
         bool pkt_success = false;
-        uint32_t timeout = is_last_in_block ? 6000 : 4000;
-        uint8_t resp[32];
+        bool session_broken = false;
+        uint32_t timeout = is_last_in_block ? EPD_PKT_TIMEOUT_LAST_MS : EPD_PKT_TIMEOUT_MS;
 
-        for (int retry = 0; retry < 8; retry++) {
+        for (int attempt = 0; attempt < EPD_PKT_ATTEMPTS; attempt++) {
             int len = isodep_transceive(pkt_ptr, pkt_len, resp, sizeof(resp), timeout);
             uint16_t sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
             if (len >= 2 && sw == 0x9000) {
                 pkt_success = true;
                 break;
             }
-            uint16_t agc = pn5180_get_agc();
-            printf("\n  [WARN][EPD RAM] Packet [%d/%d] retry %d: len=%d, SW=%04X (AGC=%d)\n",
-                   i + 1, s_packet_count, retry + 1, len, sw, agc);
-            // 失败后延长纯载波回血：让无源屏储能电容充分补充（len=-1 多为场耦合/欠压）
-            vTaskDelay(pdMS_TO_TICKS(400));
+            printf("\n  [WARN][EPD RAM] Packet [%d/%d] blk=%d sub=%d attempt %d: len=%d, SW=%04X (AGC=%d)\n",
+                   pkt_index + 1, s_packet_count, pkt_ptr[5], pkt_ptr[6], attempt + 1,
+                   len, sw, pn5180_get_agc());
+
+            // 屏幕明确回了状态字错误（复位/无文件/序列错/权限丢失）：不要再空转重试，
+            // 立刻重建会话才是唯一有效动作。
+            if (len >= 2 && (sw == 0x6986 || sw == 0x68C6 || sw == 0x6982 ||
+                             sw == 0x6985 || sw == 0x6995)) {
+                session_broken = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
         }
 
         if (!pkt_success) {
-            printf("\n[ERROR] 第 %d 个分包传输失败，通信异常！\n", i + 1);
-            snprintf(s_status_msg, sizeof(s_status_msg), "第 %d 个分包传输失败，通信异常！", i + 1);
-            s_refresh_error = true;
-            s_refresh_busy = false;
-            pn5180_rf_field_off();
-            vTaskDelete(NULL);
-            return;
+            if (recoveries >= EPD_MAX_SESSION_RECOVER) {
+                printf("\n[ERROR] 第 %d 个分包失败，且已重建会话 %d 次仍未通！\n",
+                       pkt_index + 1, recoveries);
+                snprintf(s_status_msg, sizeof(s_status_msg),
+                         "第 %d 个分包传输失败（已重建会话 %d 次），请检查贴合度后重试！",
+                         pkt_index + 1, recoveries);
+                fatal = true;
+                break;
+            }
+            recoveries++;
+            snprintf(s_status_msg, sizeof(s_status_msg),
+                     "分包 %d 通信失步(%s)，正在重建 NFC 会话 (%d/%d)...",
+                     pkt_index + 1, session_broken ? "屏幕回报状态错误" : "应答丢失",
+                     recoveries, EPD_MAX_SESSION_RECOVER);
+
+            if (!nfc_session_recover(&info, recoveries)) {
+                printf("\n[ERROR] 会话重建失败，屏幕可能已离开天线！\n");
+                snprintf(s_status_msg, sizeof(s_status_msg), "会话重建失败，屏幕可能已离开天线！");
+                fatal = true;
+                break;
+            }
+            printf("[NFC Recover] 会话已重建，从第 1/%d 分包重新下发整幅点阵\n", s_packet_count);
+            pkt_index = 0;
+            ram_off = 0;
+            s_progress_percent = 45;
+            continue;
         }
 
-        if ((i + 1) % 10 == 0 || (i + 1) == s_packet_count) {
-            int p = 45 + (int)((float)(i + 1) / s_packet_count * 35.0f);
+        ram_off += pkt_len;
+        pkt_index++;
+
+        if (pkt_index % 10 == 0 || pkt_index == s_packet_count) {
+            int p = 45 + (int)((float)pkt_index / s_packet_count * 35.0f);
             s_progress_percent = p;
             snprintf(s_status_msg, sizeof(s_status_msg), "正在传输分包: %d/%d (%d%%)...",
-                     i + 1, s_packet_count, (i + 1) * 100 / s_packet_count);
+                     pkt_index, s_packet_count, pkt_index * 100 / s_packet_count);
             printf("[EPD Driver] Image Transfer: %3d/%d packets (%.1f%%)...\n",
-                   i + 1, s_packet_count, (float)(i + 1) * 100.0f / s_packet_count);
+                   pkt_index, s_packet_count, (float)pkt_index * 100.0f / s_packet_count);
             fflush(stdout);
         }
 
@@ -295,13 +357,17 @@ static void nfc_refresh_worker_task(void *pvParameters)
         } else {
             vTaskDelay(pdMS_TO_TICKS(EPD_D3_SUBPACKET_GAP_MS));
         }
+        // 注意：这里绝不能插入 500ms 级别的纯载波"回血"间隙。
+        // 无调制时间超过屏幕 FWT 会让 A0 屏直接丢弃 ISO-DEP 接收状态，
+        // 之后第一个包必然 TIMEOUT，块号随即错位（实测第 32 包必挂）。
+    }
 
-        // 周期性纯载波回血：保持射频场、暂停数据，给无源屏储能电容充电
-        if ((i + 1) % EPD_RECHARGE_EVERY_N == 0 && (i + 1) < s_packet_count) {
-            vTaskDelay(pdMS_TO_TICKS(EPD_RECHARGE_MS));
-            printf("[EPD Driver] 纯载波回血 %dms (%d/%d)...\n",
-                   EPD_RECHARGE_MS, i + 1, s_packet_count);
-        }
+    if (fatal) {
+        s_refresh_error = true;
+        s_refresh_busy = false;
+        pn5180_rf_field_off();
+        vTaskDelete(NULL);
+        return;
     }
 
     // Stage 4.5: Saturate MLCC Energy Reservoir
@@ -311,10 +377,12 @@ static void nfc_refresh_worker_task(void *pvParameters)
     vTaskDelay(pdMS_TO_TICKS(2000));
 
     // Stage 5: Trigger Refresh (D4)
-    printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4: 2000ms)...\n");
-    snprintf(s_status_msg, sizeof(s_status_msg), "正在触发高压电泳刷新 (D4 软启动)...");
+    // 上电等待从 2000ms 提到 6000ms（权威实现默认值）：A0 屏耦合偏弱（AGC≈200）时，
+    // 2 秒预充撑不住高压泵启动，表现为"数据传完了但画面不动"。
+    printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4: Precharge=%dms)...\n", EPD_D4_POWER_MS);
+    snprintf(s_status_msg, sizeof(s_status_msg), "正在触发高压电泳刷新 (D4 预充 %d ms)...", EPD_D4_POWER_MS);
     s_progress_percent = 85;
-    if (!epd_trigger_refresh(2000, false)) {
+    if (!epd_trigger_refresh(EPD_D4_POWER_MS, false)) {
         printf("[ERROR] 触发刷新指令响应失败！\n");
         snprintf(s_status_msg, sizeof(s_status_msg), "触发刷新指令响应失败！");
         s_refresh_error = true;
@@ -332,6 +400,33 @@ static void nfc_refresh_worker_task(void *pvParameters)
 
     epd_hold_and_keepalive_cb(EPD_ESCORT_HOLD_SECONDS, on_escort_progress);
 
+    // Stage 6.5: DE 闭环确认
+    // 权威口径：屏幕报告"忙"→ 连续空闲才算真正刷完；只靠固定时长护航是无法确认的
+    // （这正是"偶尔流程走完但画面没变"却查不出来的原因）。
+    snprintf(s_status_msg, sizeof(s_status_msg), "高压护航结束，正在读取屏幕忙状态确认刷新完成...");
+    s_progress_percent = 98;
+    bool refresh_confirmed = false;
+    int busy_seen = 0;
+    for (int i = 0; i < 10; i++) {
+        uint8_t st = 0xFF;
+        if (epd_query_de(&st)) {
+            printf("[EPD Driver] DE status %d/10: %s\n", i + 1, st == 0x01 ? "BUSY (still refreshing)" : "IDLE");
+            if (st == 0x01) busy_seen++;
+            if (st == 0x00 && busy_seen > 0) {
+                refresh_confirmed = true;
+                break;
+            }
+        } else {
+            printf("[EPD Driver] DE status %d/10: no valid answer\n", i + 1);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
+    if (refresh_confirmed) {
+        printf("[EPD Driver] Refresh confirmed by DE: busy -> idle.\n");
+    } else {
+        printf("[WARN][EPD Driver] Refresh NOT confirmed by DE (no busy->idle transition observed).\n");
+    }
+
     // 4-Step Safe Shutdown & RF Cut Off
     snprintf(s_status_msg, sizeof(s_status_msg), "正在执行 4 步高压电荷泵安全泄放与关场...");
     s_progress_percent = 99;
@@ -340,9 +435,14 @@ static void nfc_refresh_worker_task(void *pvParameters)
     s_progress_percent = 100;
     s_refresh_done = true;
     s_refresh_busy = false;
-    snprintf(s_status_msg, sizeof(s_status_msg), "[完成] 墨水屏刷新大功告成！画面已固化，射频天线场已安全断电。");
+    if (refresh_confirmed) {
+        snprintf(s_status_msg, sizeof(s_status_msg), "[完成] 墨水屏刷新完成（DE 忙→空闲已确认），画面已固化。");
+    } else {
+        snprintf(s_status_msg, sizeof(s_status_msg), "[完成] 流程已跑完，但 DE 未确认忙→空闲，请目视确认画面。");
+    }
     printf("\n==========================================================\n");
-    printf("  [SUCCESS] 墨水屏物理刷新完成！画面已固化，射频天线场已断电！\n");
+    printf("  [SUCCESS] 墨水屏物理刷新流程结束（DE 确认=%s），射频天线场已断电！\n",
+           refresh_confirmed ? "yes" : "no");
     printf("==========================================================\n\n");
     vTaskDelete(NULL);
 }

@@ -9,7 +9,12 @@
 
 static uint8_t s_block_number = 0;
 static bool s_saw_wtx = false;   // 最近一次 transceive 是否收到过 S(WTX)
-#define MAX_TX_INF 240
+
+// 单帧 INF 上限。RATS 以 FSDI=8 协商 FSD=256：一个完整帧 = PCB(1) + INF + CRC(2)，
+// 所以 INF 最大为 253 字节。旧实现取 240，让 241~250 字节的 D3 分包被迫拆成
+// "链接帧 + R(ACK) 往返"，凭空多出一整次空中往返和一次块号翻转——A0 屏丢应答后
+// 彻底失步多半就发生在这条路径上。取 253 可让绝大部分 D3 包单帧发完，同时严格不超 FSD。
+#define MAX_TX_INF 253
 
 void isodep_reset_block_number(void) {
     s_block_number = 0;
@@ -93,6 +98,17 @@ bool isodep_rats(uint8_t *ats, int *ats_len) {
     int len = pn5180_transceive_rf(rats_cmd, sizeof(rats_cmd), buf, sizeof(buf), 200);
     if (len <= 0) return false;
 
+    // ATS 诊断：TL, T0(FSCI 在高 4 位)... 不同批次屏 FSC 可能不同，
+    // FSC 小于我们单帧长度时会出现"能寻卡、能认证、传几个包就丢应答"，必须先看清。
+    if (len >= 2) {
+        static const uint16_t fsc_tab[] = { 16, 24, 32, 40, 48, 64, 96, 128, 256, 512, 768, 1024, 1536, 2048 };
+        int fsci = (buf[1] >> 4) & 0x0F;
+        int fsc = (fsci < 14) ? fsc_tab[fsci] : 0;
+        printf("[ISODEP] ATS len=%d FSCI=%d (FSC=%dB) :", len, fsci, fsc);
+        for (int i = 0; i < len && i < 16; i++) printf(" %02X", buf[i]);
+        printf("\n");
+    }
+
     if (ats && ats_len) {
         memcpy(ats, buf, len);
         *ats_len = len;
@@ -101,6 +117,11 @@ bool isodep_rats(uint8_t *ats, int *ats_len) {
 }
 
 int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uint16_t resp_max_len, uint32_t timeout_ms) {
+    return isodep_transceive_ex(apdu, apdu_len, resp, resp_max_len, timeout_ms, false);
+}
+
+int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uint16_t resp_max_len,
+                         uint32_t timeout_ms, bool return_on_wtx) {
     s_saw_wtx = false;  // 每次调用重新统计
     size_t offset = 0;
     while (offset < apdu_len || apdu_len == 0) {
@@ -110,7 +131,7 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
         }
         bool more = (offset + chunk_len) < apdu_len;
 
-        uint8_t tx_frame[260];
+        uint8_t tx_frame[264];
         uint8_t pcb = 0x02 | (s_block_number & 0x01);
         if (more) {
             pcb |= 0x10;
@@ -121,7 +142,7 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
         }
         size_t tx_len = 1 + chunk_len;
 
-        uint8_t orig_tx_frame[260];
+        uint8_t orig_tx_frame[264];
         memcpy(orig_tx_frame, tx_frame, tx_len);
         size_t orig_tx_len = tx_len;
 
@@ -131,12 +152,14 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
         int rack_retries = 0;
         // 主动重同步（A0 随机失步恢复；A1 不超时故不进入）
         int resync_count = 0;                  // 已翻转块号试探的次数
-        uint8_t base_block = s_block_number;   // 本 APDU 初始块号，6986 后据此翻回
-        const int max_chunk_retries = 10;
-        const int max_resync = 2;              // 最多"翻过去、翻回来"各一次
+        uint8_t base_block = s_block_number;   // 本 APDU 初始块号
+        // 次数压到很小：失步后与其在这里空转（旧版 10×4s = 40s 的"卡死"假象），
+        // 不如尽快返回 ISODEP_RC_NO_RESPONSE，让上层重建会话后整包重传。
+        const int max_chunk_retries = 3;
+        const int max_resync = 1;              // 最多"翻过去"一次
 
         while (!chunk_done) {
-            uint8_t rx_frame[260];
+            uint8_t rx_frame[264];
             int rx_len = pn5180_transceive_rf(tx_frame, tx_len, rx_frame, sizeof(rx_frame), timeout_ms);
             if (rx_len <= 0) {
                 chunk_retries++;
@@ -154,16 +177,12 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
                 if (chunk_retries > max_chunk_retries) {
                     if (resync_count >= max_resync) {
                         s_block_number = base_block;  // 恢复，避免污染下一个 APDU
-                        return -1;
+                        return ISODEP_RC_NO_RESPONSE;
                     }
                     // ===== 主动重同步探测 =====
                     // 同块号已重发 max_chunk_retries 次仍无应答，说明屏幕可能已失步
                     // （收下该帧但应答丢失 → 屏幕期望另一块号 → 一直重发同块号被丢）。
-                    // 与旧版"每 3 次盲目 toggle"的本质区别：
-                    //   1) 只有确认重发无望后才翻转【一次】；
-                    //   2) 若翻转后仍无应答，会翻回原块号再试，绝不持续用错块号。
-                    //   3) 屏幕的 I-block/R 应答会自然重新同步 s_block_number。
-                    // A1 屏不超时，整段逻辑零触发，成功路径不受任何影响。
+                    // 只翻转【一次】，若仍无应答就交给上层重建会话，绝不持续用错块号。
                     resync_count++;
                     s_block_number ^= 1;
                     chunk_retries = 0;
@@ -172,13 +191,13 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
                     tx_len = orig_tx_len;
                     printf("[ISODEP-DIAG] active-resync %d/%d: toggle blk=%d (base=%d)\n",
                            resync_count, max_resync, s_block_number, base_block);
-                    vTaskDelay(pdMS_TO_TICKS(50));
+                    vTaskDelay(pdMS_TO_TICKS(20));
                     continue;
                 }
                 // 标准 ISO-DEP 超时重传：先重发【相同块号】的 I-block。
                 memcpy(tx_frame, orig_tx_frame, orig_tx_len);
                 tx_len = orig_tx_len;
-                vTaskDelay(pdMS_TO_TICKS(50));
+                vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
 
@@ -186,12 +205,19 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
             if ((rx_frame[0] & 0xF7) == 0xF2) {
                 s_saw_wtx = true;   // 屏幕确认收到命令并声明进入处理/刷新
                 wtx_count++;
-                if (wtx_count > 80) return -2;
+                if (wtx_count > 80) return ISODEP_RC_WTX_OVERFLOW;
                 uint8_t wtxm = rx_frame[1] & 0x3F;
                 uint8_t wtx_resp[2] = { 0xF2, wtxm };
                 tx_frame[0] = wtx_resp[0];
                 tx_frame[1] = wtx_resp[1];
                 tx_len = 2;
+                if (return_on_wtx) {
+                    // 长耗时命令（D4）：屏幕已收下命令进入高压刷新，后续它会停止应答。
+                    // 这里应答完 WTX 就立刻返回，不再空等到超时。
+                    uint8_t scratch[16];
+                    pn5180_transceive_rf(tx_frame, tx_len, scratch, sizeof(scratch), 100);
+                    return ISODEP_RC_WTX_ACCEPTED;
+                }
                 continue;
             }
 
@@ -205,13 +231,15 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
                     chunk_done = true;
                     break;
                 }
-                // 非链接帧收到 R(ACK)：屏幕已收到该块只是应答丢失，
-                // 按标准翻转块号并重发，等待 I-block 应答，而不是盲目切换。
+                // 非链接帧收到 R(ACK)：屏幕已收到该块，只是它的应答（I-block）丢了。
+                // 按 ISO14443-4 重复块检测规则，必须用【同一个块号】重发，
+                // 屏幕会把应答重发一遍。旧实现翻转块号会把重发数据当成"下一块"收下，
+                // 从此两边块号错位 → 后续全部 TIMEOUT → 6986。
                 rack_retries++;
-                if (rack_retries > max_chunk_retries) return -3;
-                s_block_number ^= 1;
+                if (rack_retries > max_chunk_retries) return ISODEP_RC_RACK_OVERFLOW;
                 memcpy(tx_frame, orig_tx_frame, orig_tx_len);
                 tx_frame[0] = (0x02 | (s_block_number & 0x01));
+                tx_len = orig_tx_len;
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
@@ -225,7 +253,7 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
                 return (int)payload_len;
             }
 
-            return -4;
+            return ISODEP_RC_BAD_FRAME;
         }
 
         if (apdu_len == 0) break;
