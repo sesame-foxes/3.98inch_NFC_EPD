@@ -126,17 +126,24 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 }
 
 /* ----------------- NFC 会话管理（寻卡 / RATS / 身份 / PIN / 失步重建） ----------------- */
-// 单包应答超时：正常应答只有数十毫秒，绝不能用 4s/6s 去"死等"——
-// 旧逻辑一个包卡住就是 10 次 × 4s = 40s，用户看到的就是"卡死不刷新"。
-// 800ms 足够判断"这一帧有没有应答"，再长只是在浪费时间。
-#define EPD_PKT_TIMEOUT_MS        800
-#define EPD_PKT_TIMEOUT_LAST_MS   1500
-// 包级重试：传输层内部已做 6 次同块号重发（间隔 120ms 纯载波），这里再给 4 轮，
-// 只有"屏幕明确回报状态字错误"才会提前 break 去重建会话。
-#define EPD_PKT_ATTEMPTS          4
-#define EPD_PKT_RETRY_GAP_MS      150
-// 块首包（sub=0）重试间隔：紧跟块末包提交后的屏幕忙窗口，给足解压/写缓存时间
-#define EPD_PKT_BLOCKHEAD_RETRY_GAP_MS 600
+// 【超时必须给足 2026-12-11 02:0x 修正】
+// 权威实现 PanelProtocol.java 对每个 D3 包的应答超时是 5000ms，且全程不做重发。
+// 原因：每个分包（isLast=1，即"块末包"）到达后，屏幕要做一整块 2000 字节的
+// LZO 解压 + 帧缓存写入，期间射频前端基本不响应。monitor_log8 实证：56 个包
+// 恰好对应 56 个 2000 字节块（高度可压缩图，每块压成 ~150 字节，sub 恒为 0），
+// 也就是【每一个包都是块末包】。我们把超时压到 1500ms 后，屏幕还没来得及
+// 提交完就被判定"无应答"，随后连带重发/重建会话把它彻底推入沉默。
+// 800ms -> 3000ms，1500ms -> 5000ms（与权威实现对齐）。
+#define EPD_PKT_TIMEOUT_MS        3000
+#define EPD_PKT_TIMEOUT_LAST_MS   5000
+// 包级尝试：传输层内部已做同块号重发，这里 2 轮足够；超时一次就是 5s，
+// 再多轮只是把"屏幕正在提交"拖成"屏幕彻底失步"。
+#define EPD_PKT_ATTEMPTS          2
+// 重发前的纯载波间隔：屏幕忙时不连发，避免把半接收的帧塞进它正在提交的窗口
+#define EPD_PKT_RETRY_GAP_MS      300
+#define EPD_PKT_BLOCKHEAD_RETRY_GAP_MS 300
+// DE 探活成功（屏幕只是忙）时允许额外重发的次数：这条路径不重建会话，代价极低
+#define EPD_PKT_ALIVE_RETRIES     6
 #define EPD_MAX_SESSION_RECOVER   6
 #define EPD_RECOVER_POLL_TRIES    20
 
@@ -290,6 +297,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
     int recoveries = 0;
     uint8_t resp[32];
     bool fatal = false;
+    // 应答耗时统计：每个"块末包"的应答耗时 = 屏幕解压+写帧缓存的实际耗时。
+    // 这是判断超时该设多少的唯一实测依据，也用来确认 5s 超时是否真的必要。
+    uint32_t pkt_ms_max = 0;
+    uint64_t pkt_ms_sum = 0;
+    uint32_t pkt_ms_cnt = 0;
 
     while (pkt_index < s_packet_count) {
         if (ram_off + 7 > s_total_wire_bytes) {
@@ -312,17 +324,29 @@ static void nfc_refresh_worker_task(void *pvParameters)
         bool pkt_success = false;
         bool session_broken = false;
         uint32_t timeout = is_last_in_block ? EPD_PKT_TIMEOUT_LAST_MS : EPD_PKT_TIMEOUT_MS;
+        int alive_retries = 0;   // "屏幕探活成功、只是忙"的重发次数上限
 
         for (int attempt = 0; attempt < EPD_PKT_ATTEMPTS; attempt++) {
+            int64_t t0 = esp_timer_get_time();
             int len = isodep_transceive(pkt_ptr, pkt_len, resp, sizeof(resp), timeout);
+            uint32_t dt_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
             uint16_t sw = (len >= 2) ? (((uint16_t)resp[len - 2] << 8) | resp[len - 1]) : 0;
             if (len >= 2 && sw == 0x9000) {
                 pkt_success = true;
+                pkt_ms_sum += dt_ms;
+                pkt_ms_cnt++;
+                if (dt_ms > pkt_ms_max) pkt_ms_max = dt_ms;
+                // 慢包单独打印：这是"屏幕提交一块要多久"的直接读数
+                if (dt_ms > 300) {
+                    printf("\n  [EPD TIMING] Packet [%d/%d] blk=%d sub=%d ack=%lums (isLast=%d)\n",
+                           pkt_index + 1, s_packet_count, pkt_ptr[5], pkt_ptr[6],
+                           (unsigned long)dt_ms, is_last_in_block ? 1 : 0);
+                }
                 break;
             }
-            printf("\n  [WARN][EPD RAM] Packet [%d/%d] blk=%d sub=%d attempt %d: len=%d, SW=%04X (AGC=%d)\n",
+            printf("\n  [WARN][EPD RAM] Packet [%d/%d] blk=%d sub=%d attempt %d: len=%d, SW=%04X, waited=%lums (AGC=%d)\n",
                    pkt_index + 1, s_packet_count, pkt_ptr[5], pkt_ptr[6], attempt + 1,
-                   len, sw, pn5180_get_agc());
+                   len, sw, (unsigned long)dt_ms, pn5180_get_agc());
 
             // 屏幕明确回了状态字错误（复位/无文件/序列错/权限丢失）：不要再空转重试，
             // 立刻重建会话才是唯一有效动作。
@@ -332,20 +356,29 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 break;
             }
 
-            // 传输层已经用同一块号重发 3 次仍无任何应答：屏幕侧的 ISO-DEP 会话已经死了
-            // （monitor_log7 实测：连 5 字节尾帧都不回，irq 里没有 RX 位，而重建会话时
-            // RATS/D1/PIN 立刻成功）。此时再在这里重试只是把 4×2.8s 白白烧在空转上，
-            // 而且越拖屏幕越可能再次复位重启。直接交给会话重建。
-            if (len == ISODEP_RC_NO_RESPONSE) {
+            // ===== 关键：先探活，再决定"重发"还是"重建会话" =====
+            // 以前只要一次无应答就直接重建会话，代价是整幅图从第 1 包重传；
+            // 但如果屏幕只是还在提交上一块（忙），会话其实是好的，重建纯属浪费。
+            // DE 查询（F0 DE 00 00 01）走同一条 ISO-DEP 通道：
+            //   能应答 => ISO-DEP 会话存活，屏幕只是忙，原块号重发即可；
+            //   不应答 => 连 5 字节都发不出/收不到，会话确实死了，才重建。
+            if (len == ISODEP_RC_NO_RESPONSE || len < 0) {
+                uint8_t de_state = 0xFF;
+                if (epd_query_de(&de_state)) {
+                    printf("\n  [EPD PROBE] DE answered 0x%02X -> screen alive, retransmitting block %d\n",
+                           de_state, pkt_ptr[5]);
+                    if (de_state == 0x01) vTaskDelay(pdMS_TO_TICKS(EPD_PKT_RETRY_GAP_MS));
+                    if (alive_retries++ < EPD_PKT_ALIVE_RETRIES) {
+                        attempt--;      // 探活成功不消耗包级重试配额
+                    }
+                    continue;   // 会话存活：不重建、不退回第 1 包
+                }
+                printf("\n  [EPD PROBE] DE no answer -> ISO-DEP session dead\n");
                 session_broken = true;
                 break;
             }
 
-            // 其余情况（本地发送失败 / 收到无法识别帧）：屏幕状态没变，给纯载波回血后重发。
-            // 块首包（sub=0）额外给足时间：它紧跟在上一块提交之后。
-            uint32_t gap = (pkt_ptr[6] == 0) ? EPD_PKT_BLOCKHEAD_RETRY_GAP_MS
-                                             : EPD_PKT_RETRY_GAP_MS;
-            vTaskDelay(pdMS_TO_TICKS(gap));
+            vTaskDelay(pdMS_TO_TICKS(EPD_PKT_RETRY_GAP_MS));
         }
 
         if (!pkt_success) {
@@ -385,8 +418,10 @@ static void nfc_refresh_worker_task(void *pvParameters)
             s_progress_percent = p;
             snprintf(s_status_msg, sizeof(s_status_msg), "正在传输分包: %d/%d (%d%%)...",
                      pkt_index, s_packet_count, pkt_index * 100 / s_packet_count);
-            printf("[EPD Driver] Image Transfer: %3d/%d packets (%.1f%%)...\n",
-                   pkt_index, s_packet_count, (float)pkt_index * 100.0f / s_packet_count);
+            printf("[EPD Driver] Image Transfer: %3d/%d packets (%.1f%%) ack avg=%lums max=%lums\n",
+                   pkt_index, s_packet_count, (float)pkt_index * 100.0f / s_packet_count,
+                   (unsigned long)(pkt_ms_cnt ? (uint32_t)(pkt_ms_sum / pkt_ms_cnt) : 0),
+                   (unsigned long)pkt_ms_max);
             fflush(stdout);
         }
 
@@ -398,6 +433,14 @@ static void nfc_refresh_worker_task(void *pvParameters)
         // 注意：这里绝不能插入 500ms 级别的纯载波"回血"间隙。
         // 无调制时间超过屏幕 FWT 会让 A0 屏直接丢弃 ISO-DEP 接收状态，
         // 之后第一个包必然 TIMEOUT，块号随即错位（实测第 32 包必挂）。
+    }
+
+    if (!fatal) {
+        printf("[EPD TIMING] D3 传图完成：%d 包，应答耗时 avg=%lums max=%lums（即屏幕提交一块的实际耗时）\n",
+               s_packet_count,
+               (unsigned long)(pkt_ms_cnt ? (uint32_t)(pkt_ms_sum / pkt_ms_cnt) : 0),
+               (unsigned long)pkt_ms_max);
+        fflush(stdout);
     }
 
     if (fatal) {

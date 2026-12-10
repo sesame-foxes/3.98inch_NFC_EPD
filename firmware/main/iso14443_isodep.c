@@ -155,11 +155,15 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
         int rack_retries = 0;
         int spi_fail_count = 0;                // 本地发送失败次数（与空中失步分开统计）
         uint8_t base_block = s_block_number;   // 本 APDU 初始块号
-        // 次数收到 3：2026-12-11 实测（monitor_log7）失败时全是"连 5 字节尾帧都无应答"，
-        // 且 irq 里没有 RX 位——屏幕已经复位，ISO-DEP 会话失效，重发多少次都没用。
-        // 每次重发要 800ms 超时 + 120ms 回血，6 次空转 5.5s，只会让屏幕更晚被重新激活。
-        const int max_chunk_retries = 3;
-        const int retry_gap_ms = 120;          // 期间射频场保持开启 = 纯载波回血
+        // 【2026-12-11 02:0x 修正】传输层不再做"多次连发"。
+        // 权威实现（PanelProtocol.java）对单个 D3 包只等 5000ms、从不重发，因为它面对的是
+        // 同一个屏幕：每收到一个块末包，屏幕要解压 2000 字节并写帧缓存，这段时间它对
+        // APDU 完全沉默。此前的做法是 800ms 超时 + 3 次连发（间隔 120ms），等于在屏幕
+        // 正忙的窗口里连续丢帧进去，把这帧越推越远，最后连 ISO-DEP 都失步。
+        // 现在：一次超时就是一次完整 5s 等待；仍无应答只补发【一次】（间隔 250ms 纯载波），
+        // 再不行立刻返回，交给上层用 DE 探活判断"是忙还是死"。
+        const int max_chunk_retries = 1;
+        const int retry_gap_ms = 250;          // 期间射频场保持开启 = 纯载波回血
         // 本地 SPI 失败允许比空中重传多试几次：这类失败不消耗屏幕侧状态，纯属本地重试。
         const int max_spi_fail_retries = 6;
 
