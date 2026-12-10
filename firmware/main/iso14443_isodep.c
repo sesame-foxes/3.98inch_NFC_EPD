@@ -129,6 +129,17 @@ int isodep_transceive(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, uin
             int rx_len = pn5180_transceive_rf(tx_frame, tx_len, rx_frame, sizeof(rx_frame), timeout_ms);
             if (rx_len <= 0) {
                 chunk_retries++;
+                // 诊断：区分 PN5180 SPI 失败(-1) 与屏幕无应答超时(0)
+                if (chunk_retries == 1 || chunk_retries == max_chunk_retries) {
+                    uint32_t irq_diag = 0;
+                    bool irq_ok = pn5180_read_register(REG_IRQ_STATUS, &irq_diag);
+                    printf("[ISODEP-DIAG] fail retry=%d rx_len=%d(%s) irq_ok=%d irq=0x%08lx agc=%u pcb=0x%02x tx_len=%d more=%d blk=%d\n",
+                           chunk_retries, rx_len,
+                           rx_len < 0 ? "SPI_FAIL" : "TIMEOUT",
+                           irq_ok, (unsigned long)irq_diag,
+                           pn5180_get_agc(), pcb, (int)tx_len, more ? 1 : 0,
+                           s_block_number);
+                }
                 if (chunk_retries > max_chunk_retries) {
                     return -1;
                 }
