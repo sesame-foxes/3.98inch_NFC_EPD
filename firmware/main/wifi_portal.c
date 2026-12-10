@@ -731,15 +731,94 @@ static void nfc_refresh_worker_task(void *pvParameters)
     // D4 后退出/重启了会话，再往旧会话里灌 APDU 一条都不会回。
     // 现在每轮：纯载波静默（不打扰它自主刷新）→ 关场重开重新 RATS 回到会话 → 查 DE。
     // 这样"屏幕还活着吗"和"刷新到底完成没有"才第一次成为可回答的问题。
-    printf("\n[Stage 6/6] 刷新确认：静默 %ds → 重激活会话 → 查 DE，最多 %d 轮...\n",
-           EPD_REFRESH_QUIET_SECONDS, EPD_REFRESH_VERIFY_ROUNDS);
     snprintf(s_status_msg, sizeof(s_status_msg), "高压电泳刷新中，正在等待并查询屏幕状态...");
     s_progress_percent = 86;
-    (void)on_escort_progress;   // 旧的连续轮询路径已由三段式替代
+    (void)on_escort_progress;   // 旧的连续轮询路径已由下面两条分支替代
 
     bool refresh_confirmed = false;
     int de_ans = 0, de_busy_cnt = 0, de_idle_cnt = 0, de_none_cnt = 0;
     int rounds_reactivated = 0;
+
+    if (d4_rc == 1) {
+        // ---------- 路径一：D4 已回 9000 → 同一会话上连续轮询，绝不打断 ----------
+        // 【2026-12-11 06:0x 关键修正】这一段是 test14 之后新增的，也是本轮的核心。
+        //
+        // test14 事实：D4 在 S(WTX)x25 之后回了 `02 90 00`，说明屏幕当场受理并进入预充；
+        // 但 Stage 6 走的是"静默 60s -> 关场重开 -> 重新 RATS -> 查 3 次 DE"，
+        // 4 轮下来 DE 24 次全 BUSY、从未见 00，AGC 全程 195~197 几乎不动。
+        //
+        // 根因：D4 回 9000 时会话是【活的】（DE 能应答即为证），而关场重开会销毁会话、
+        // 让屏幕跟着掉电，把正在进行的电泳刷新硬生生打断 —— 这正对应"屏幕一瞬间有反应"。
+        // 参考实现就在同一会话上每 500ms 连查 refresh_status 直到 00，从不关场。
+        printf("\n[Stage 6/6] D4 已回 9000 → 连续 DE 轮询（%dms 一次，最长 %ds，"
+               "期间不关场、不重建会话）...\n", EPD_D4_OK_POLL_MS, EPD_D4_OK_POLL_SECONDS);
+
+        const uint32_t total_ms = (uint32_t)EPD_D4_OK_POLL_SECONDS * 1000u;
+        uint32_t t_start = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        uint32_t elapsed = 0;
+        int idle_streak = 0;
+        int last_busy_sec = -1;
+        uint16_t agc_min = 0xFFFF, agc_max = 0;
+
+        while (1) {
+            elapsed = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - t_start;
+            if (elapsed >= total_ms) break;
+
+            uint16_t agc = pn5180_get_agc();
+            if (agc > 0) {
+                if (agc < agc_min) agc_min = agc;
+                if (agc > agc_max) agc_max = agc;
+            }
+
+            uint8_t st = 0xFF;
+            if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
+                de_ans++;
+                if (st == 0x00) {
+                    de_idle_cnt++;
+                    idle_streak++;
+                    printf("[Stage 6]   DE: IDLE %d/%d t=%lums AGC=%u\n",
+                           idle_streak, EPD_ESCORT_IDLE_CONFIRM,
+                           (unsigned long)elapsed, agc);
+                    if (idle_streak >= EPD_ESCORT_IDLE_CONFIRM) {
+                        refresh_confirmed = true;
+                        printf("[Stage 6]   刷新完成确认：连续 %d 次 IDLE(00)，耗时 %lums\n",
+                               EPD_ESCORT_IDLE_CONFIRM, (unsigned long)elapsed);
+                        break;
+                    }
+                } else {
+                    de_busy_cnt++;
+                    idle_streak = 0;
+                    int sec = (int)(elapsed / 1000u);
+                    if (sec / 10 != last_busy_sec / 10 || last_busy_sec < 0) {
+                        last_busy_sec = sec;
+                        printf("[Stage 6]   DE: BUSY t=%ds/%ds AGC=%u\n",
+                               sec, EPD_D4_OK_POLL_SECONDS, agc);
+                    }
+                }
+            } else {
+                de_none_cnt++;
+            }
+
+            int pct = 86 + (int)((elapsed * 12u) / total_ms);
+            if (pct > 98) pct = 98;
+            s_progress_percent = pct;
+            snprintf(s_status_msg, sizeof(s_status_msg),
+                     "高压刷新中（DE 轮询 %lu/%ds，BUSY %d 次 / IDLE %d 次）...",
+                     (unsigned long)(elapsed / 1000u), EPD_D4_OK_POLL_SECONDS,
+                     de_busy_cnt, de_idle_cnt);
+
+            vTaskDelay(pdMS_TO_TICKS(EPD_D4_OK_POLL_MS));
+        }
+
+        if (agc_min == 0xFFFF) agc_min = 0;
+        printf("[Stage 6] 连续轮询结束：DE 应答 %d 次（BUSY %d / IDLE %d），无应答 %d 次；"
+               "AGC min=%u max=%u span=%u\n",
+               de_ans, de_busy_cnt, de_idle_cnt, de_none_cnt, agc_min, agc_max,
+               (unsigned)(agc_max - agc_min));
+    } else {
+        // ---------- 路径二：D4 结果未知/仅受理 → 静默 + 周期重激活查证 ----------
+        printf("\n[Stage 6/6] 刷新确认：静默 %ds → 重激活会话 → 查 DE，最多 %d 轮...\n",
+               EPD_REFRESH_QUIET_SECONDS, EPD_REFRESH_VERIFY_ROUNDS);
 
     for (int round = 0; round < EPD_REFRESH_VERIFY_ROUNDS && !refresh_confirmed; round++) {
         int quiet_s = (round == 0) ? EPD_REFRESH_QUIET_SECONDS : EPD_REFRESH_QUIET_STEP_SECONDS;
@@ -785,14 +864,24 @@ static void nfc_refresh_worker_task(void *pvParameters)
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
     }
+    }   // end else (d4_rc != 1)
 
     // Stage 6.5: 汇总判定
     snprintf(s_status_msg, sizeof(s_status_msg), "正在汇总屏幕忙状态，确认刷新是否真正完成...");
     s_progress_percent = 98;
     if (refresh_confirmed) {
-        printf("[EPD Driver] 刷新已确认完成：重激活后 DE 回 00（IDLE）。\n");
+        printf("[EPD Driver] 刷新已确认完成：DE 回 00（IDLE）。\n");
     } else if (d4_rc == 1) {
-        printf("[EPD Driver] DE 未观察到 IDLE，但 D4 已回 9000（受理语义明确），按已启动处理。\n");
+        // 连续轮询 240 秒全程 BUSY：D4 确实被受理（9000），屏幕也在应答，
+        // 但刷新始终没有推进到 00。这个组合把问题钉死在"电泳没跑起来"，
+        // 而不是链路/命令/会话 —— 后三者全通（9000 + DE 应答）。
+        printf("[ERROR][EPD Driver] 连续轮询 %ds 全程 BUSY：D4 已受理(9000)、DE 持续应答，"
+               "但刷新从未完成。\n", EPD_D4_OK_POLL_SECONDS);
+        printf("[ERROR][EPD Driver] DE：应答 %d 次（BUSY %d / IDLE %d），无应答 %d 次\n",
+               de_ans, de_busy_cnt, de_idle_cnt, de_none_cnt);
+        printf("[ERROR] 结论E：链路/命令/会话/权限【全部正常】，缺的是电泳驱动的能量或时序。\n");
+        printf("[ERROR]   下一步顺序：① 提高 D4 power 字节（预充更久）② 延长 Stage 4.5 回血\n");
+        printf("[ERROR]   ③ 换官方慢速模式字节（0x00，电流需求平缓，更省储能）\n");
     } else {
         // 按"重激活是否成功"和"DE 是否应答"给出可执行的结论，而不是一句笼统的"未发生"。
         printf("[ERROR][EPD Driver] 刷新未确认完成。DE 查询：应答 %d 次（BUSY %d / IDLE %d），"
