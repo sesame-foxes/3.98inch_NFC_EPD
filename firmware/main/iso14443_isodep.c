@@ -173,6 +173,9 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
 
         int wtx_count = 0;
         bool chunk_done = false;
+        // 本轮实际使用的接收窗口。屏幕一旦申请 S(WTX)，说明它需要的时间比 FWT 长，
+        // 应答之后必须按 FWT×WTXM 放大等待窗口（FWT 实测 309ms），否则刚给完时间就又超时。
+        uint32_t rx_timeout_ms = timeout_ms;
         int chunk_retries = 0;
         int rack_retries = 0;
         int spi_fail_count = 0;                // 本地发送失败次数（与空中失步分开统计）
@@ -191,7 +194,7 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
 
         while (!chunk_done) {
             uint8_t rx_frame[264];
-            int rx_len = pn5180_transceive_rf(tx_frame, tx_len, rx_frame, sizeof(rx_frame), timeout_ms);
+            int rx_len = pn5180_transceive_rf(tx_frame, tx_len, rx_frame, sizeof(rx_frame), rx_timeout_ms);
 
             // ===== SPI/本地发送失败（rx_len < 0）与"屏幕无应答"必须严格区分 =====
             // rx_len<0 表示帧压根没上过天线（PN5180 写失败、SPI 事务被拒等），
@@ -229,6 +232,15 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                     s_block_number = base_block;
                     return ISODEP_RC_NO_RESPONSE;
                 }
+                // 【2026-12-11 04:0x】已经走过 S(WTX) 的帧不允许再重发原命令。
+                // 屏幕正在执行那条命令，此时再灌一条新命令=协议违规（正是 D4 三档全灭的成因）。
+                // 只如实返回"这一轮没拿到应答"，由上层下一轮重新发起。
+                if (wtx_count > 0) {
+                    printf("[ISODEP-DIAG] no reply after S(WTX) x%d -> NOT resending command (panel still executing)\n",
+                           wtx_count);
+                    s_block_number = base_block;
+                    return ISODEP_RC_NO_RESPONSE;
+                }
                 // 标准 ISO-DEP 超时重传：重发【同一块号】的 I-block。
                 // 间隔 120ms 期间射频场持续开启（不关场、不调制），等价于给无源屏纯载波回血。
                 memcpy(tx_frame, orig_tx_frame, orig_tx_len);
@@ -243,15 +255,29 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                 wtx_count++;
                 if (wtx_count > 80) return ISODEP_RC_WTX_OVERFLOW;
                 uint8_t wtxm = rx_frame[1] & 0x3F;
-                uint8_t wtx_resp[2] = { 0xF2, wtxm };
+                // 【2026-12-11 04:0x 关键修正】S(WTX) 的应答 PCB 必须是 0xFA，不是 0xF2。
+                // ISO/IEC 14443-4 的 S-block：b7b6=11，b5b4=11 表示 WTX，b3 = 0 请求 / 1 应答。
+                //   请求 F2 = 1111 0010，应答 FA = 1111 1010（同一规则下 DESELECT 是 C2/CA）。
+                // 旧代码回的是 0xF2 —— 那是一个"WTX 请求"，等于主机又反过来向屏幕要时间。
+                // 屏幕收到意料之外的 S-block 只能判协议错，于是就地中止当前命令、返回静默：
+                // 现场日志里"回完 WTX 应答后紧跟一帧 CRC 错被丢弃，然后 16 秒无声"正是这个。
+                // 这一条同时解释了 D4 三档全灭、以及 Stage 6 里 DE 24 次全部"无应答"
+                // （DE 其实每次都回了 WTX，只是应答不合规导致每轮都被推翻）。
+                uint8_t wtx_resp[2] = { 0xFA, wtxm };
+                printf("[ISODEP] S(WTX) #%d: panel asked WTXM=%d -> replying 0xFA/WTXM\n",
+                       wtx_count, wtxm);
+                // 按 FWT×WTXM 放大本次等待窗口（FWT 实测 309ms，取 300ms 近似），上限 8s。
+                uint32_t ext = (uint32_t)wtxm * 300u;
+                rx_timeout_ms = (ext > 8000u) ? 8000u : ext;
+                if (rx_timeout_ms < timeout_ms) rx_timeout_ms = timeout_ms;
                 tx_frame[0] = wtx_resp[0];
                 tx_frame[1] = wtx_resp[1];
                 tx_len = 2;
                 if (return_on_wtx) {
                     // 长耗时命令（D4）：屏幕已收下命令进入高压刷新，后续它会停止应答。
-                    // 这里应答完 WTX 就立刻返回，不再空等到超时。
+                    // 应答完 WTX 就立刻返回，把"到底刷没刷"交给 DE 轮询判定。
                     uint8_t scratch[16];
-                    pn5180_transceive_rf(tx_frame, tx_len, scratch, sizeof(scratch), 100);
+                    pn5180_transceive_rf(tx_frame, tx_len, scratch, sizeof(scratch), 300);
                     return ISODEP_RC_WTX_ACCEPTED;
                 }
                 continue;
