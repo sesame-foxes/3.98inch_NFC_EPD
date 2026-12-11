@@ -243,12 +243,14 @@ def map_panel_type(raw_bytes: bytes, panel_type: str = "A1") -> bytes:
     A1（直通）：块 n 里装的正是 canvas 第 n 列 —— 物理列与画布列一一对应，直通即正位。
         （mapCanvasToPhysicalCodes 反转一次 + pack_codes 反转一次，两次抵消）
 
-    A0（前半倒序 + 后半原序）：由实测锚点反解。
-        用户把【A1 直通数据】刷进 A0 屏，屏幕呈现「左半区镜像 + 右半区正相」，
-        即屏幕固有变换为：视觉左区 v <- 输入块 (275-v)，视觉右区 v <- 输入块 v。
-        于是要让视觉列 v 显示目标列 v：
-            out[0..275]   = reverse(in[0..275])
-            out[276..551] = in[276..551]
+    A0（列交错）：由 08:38 列标定图实测确定。
+        A1 直通数据刷 A0 屏，左半区呈现「镜像的 11..0」、右半区「正向的 0..11」，
+        两半各 276 列却都含完整 12 个区块 —— 说明 A0 屏把 552 块【隔一块取一块】分组：
+            视觉左区 v (0..275)  <- 输入块 (551 - 2v)   奇数块，自右向左
+            视觉右区 v (276..551) <- 输入块 2(v - 276)  偶数块，自左向右
+        反解出（与屏幕复合为恒等，双射，不丢列）：
+            out[551 - 2v] = in[v]        v = 0..275   奇数位倒着装前半
+            out[2u]       = in[276 + u]  u = 0..275   偶数位正着装后半
     """
     if panel_type.upper() == "A1":
         return raw_bytes
@@ -258,15 +260,15 @@ def map_panel_type(raw_bytes: bytes, panel_type: str = "A1") -> bytes:
     stride = HEIGHT // 4           # 每块 192 字节
     out = bytearray(len(raw_bytes))
 
-    for q in range(half):
-        # 前半：out[q] = in[half-1-q]
-        src = (half - 1 - q) * stride
-        dst = q * stride
+    for v in range(half):
+        # 奇数位倒序装前半：out[551-2v] = in[v]
+        src = v * stride
+        dst = (blocks - 1 - 2 * v) * stride
         out[dst:dst + stride] = raw_bytes[src:src + stride]
-    for q in range(half, blocks):
-        # 后半：out[q] = in[q]
-        src = q * stride
-        dst = q * stride
+    for u in range(half):
+        # 偶数位正序装后半：out[2u] = in[276+u]
+        src = (half + u) * stride
+        dst = (2 * u) * stride
         out[dst:dst + stride] = raw_bytes[src:src + stride]
 
     return bytes(out)
