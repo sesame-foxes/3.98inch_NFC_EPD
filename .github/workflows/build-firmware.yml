@@ -45,6 +45,11 @@ jobs:
           cp releases/flash_firmware.py releases/flash_firmware.bat artifacts/ || true
           ls -lh artifacts/
 
+      # 打成单个 zip：Release 里 5 个散文件要逐个点下载，不实用。
+      # 内容 = artifacts/ 下全部文件（固件三件套 + 烧写脚本），平铺无目录层级。
+      - name: Pack firmware zip
+        run: python3 tools/pack_release_zip.py
+
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -55,6 +60,13 @@ jobs:
       # 滚动发布：只维护一条 latest，每次 main 推送后覆盖更新。
       # 优点：下载链接固定、免登录、永不过期；缺点：不留历史版本
       # （历史版本用 Actions 里的 artifact 回溯，保留 90 天）。
+      # 先清掉上一次的资产，否则散文件会在同一条 release 里越积越多
+      - name: Clear previous release assets
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/clear_release_assets.py
+
       - name: Publish latest release
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: softprops/action-gh-release@v2
@@ -66,16 +78,21 @@ jobs:
             **commit** `${{ github.sha }}`
             构建 #${{ github.run_number }} · ${{ github.event.head_commit.timestamp }}
 
-            三件套一起烧（地址见 flash_firmware.py）：
+            **下载 `epd-nfc-firmware.zip` 解压即可**，内含：
+
             | 文件 | 说明 |
             |---|---|
             | `pn5180_epd_driver.bin` | 应用固件 |
             | `bootloader.bin` | bootloader |
             | `partition-table.bin` | 分区表 |
+            | `flash_firmware.py` / `.bat` | 一键烧写脚本（含烧写地址） |
+
+            烧写：解压后在该目录执行 `python flash_firmware.py --port COMx`
+            （Windows 也可直接双击 `flash_firmware.bat`）。
 
             开机横幅会打印 `[BUILD] commit=xxxxxxx`，烧完先核对这行，
             避免"以为烧的是新版其实是旧版"。
 
             这是滚动更新的 latest，每次 main 推送覆盖。要回退旧版本，
             用 Actions 里对应构建的 artifact（保留 90 天），或本地 checkout 该 commit 重编。
-          files: artifacts/*
+          files: epd-nfc-firmware.zip
