@@ -152,6 +152,14 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 #define EPD_PKT_ATTEMPTS          2
 // 重发前的纯载波间隔：屏幕忙时不连发，避免把半接收的帧塞进它正在提交的窗口
 #define EPD_PKT_RETRY_GAP_MS      100
+// 【2026-12-11 21:5x】失步后先做 RATS 链路重协商，再重发当前包。
+// 参考实现（D4U web/src/core/rf/isoDep.ts:384 resync）在单包失败后就是
+// 「重发 RATS 把块号归零 → 立刻重传当前包」，不重读 D1、不重发 PIN。
+// 这里给一个比纯载波重发略长的间隔，让屏幕从"丢帧"状态回到能应答的节点。
+#define EPD_RESYNC_GAP_MS         150
+// 总开关：置 0 即回到"首次无应答直接重建"的旧行为（对照实验用）。
+// 打开后每次失步多用 1 帧 RATS + 150ms，换来"链路抖动但卡还活着"时省掉 D1+PIN。
+#define EPD_ENABLE_RATS_RESYNC    1
 #define EPD_PKT_BLOCKHEAD_RETRY_GAP_MS 300
 // 6 -> 8：允许"自适应块间隙 400→800→1200"这三级收敛各失败一次还有余量
 // 断点续传模式下需要更多轮：实测单次会话续航 16~30 包，56 包约需 2~4 个会话，
@@ -403,6 +411,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
 
         bool pkt_success = false;
         bool session_broken = false;
+        // 【2026-12-11 21:5x】本包失步时是否已做过 RATS 链路重协商，以及它的结果。
+        // 提到循环外，一是让"重发当前包"和"重建会话"共用同一次探活（不重复发 RATS），
+        // 二是重建分支要用这个结果判断走"免断场原地重建"还是"完整重建"。
+        bool rats_done = false;
+        bool card_idle = false;
         uint32_t timeout = is_last_in_block ? EPD_PKT_TIMEOUT_LAST_MS : EPD_PKT_TIMEOUT_MS;
 
         for (int attempt = 0; attempt < EPD_PKT_ATTEMPTS; attempt++) {
@@ -451,6 +464,23 @@ static void nfc_refresh_worker_task(void *pvParameters)
             // 所以第一次 NO_RESPONSE 就直接转重建，把 15.6s 压到 1.85s。
             // 注意：传输层内部那 1 次重发仍然保留，所以这里"第 1 次"实际already 试过 2 帧。
             if (len == ISODEP_RC_NO_RESPONSE && attempt + 1 >= 1) {
+                // 【2026-12-11 21:5x · 借鉴 D4U 的 resync】失步后先花一帧重新协商链路层。
+                // RATS 会把双方的块号归零，让"重发当前包"在协议上变成一次合法的新传输，
+                // 而不是被屏幕当成重复帧丢掉。成功就重发当前包，省掉 D1(48 字节 TLV)+PIN
+                // 两个往返的重建成本；失败再按原路径重建，行为与之前完全一致。
+                // 只做一次：实测 A0 的真实故障是储能耗尽/卡复位，反复 RATS 唤不醒它。
+                if (EPD_ENABLE_RATS_RESYNC && !rats_done) {
+                    rats_done = true;
+                    uint8_t ats_probe[32];
+                    int ats_probe_len = 0;
+                    card_idle = isodep_rats(ats_probe, &ats_probe_len);
+                    if (card_idle && (attempt + 1) < EPD_PKT_ATTEMPTS) {
+                        printf("\n[NFC Recover] 单包失联，RATS 重协商成功 (ATS %d 字节)，重发当前包（不重建会话）\n",
+                               ats_probe_len);
+                        vTaskDelay(pdMS_TO_TICKS(EPD_RESYNC_GAP_MS));
+                        continue;
+                    }
+                }
                 session_broken = true;
                 break;
             }
@@ -476,15 +506,22 @@ static void nfc_refresh_worker_task(void *pvParameters)
             // 【重要】这一步不能受 session_broken 限制：monitor_log10 里 DE 探活先失败会置
             // session_broken，导致这段探活被整段跳过，自适应块间隙一次都没触发。
             // 探活必须永远执行，它是唯一能区分"卡复位"与"储能耗尽"的动作。
-            uint8_t ats_probe[32];
-            int ats_probe_len = 0;
-            bool card_idle = isodep_rats(ats_probe, &ats_probe_len);
-            if (card_idle) {
-                printf("\n[EPD PROBE] 直接 RATS 成功 (ATS len=%d, AGC=%u) -> 卡已退回 IDLE = 欠压自复位(brownout)\n",
-                       ats_probe_len, pn5180_get_agc());
+            // 【2026-12-11 21:5x】若 attempt 循环里已经为本包做过 RATS（rats_done），
+            // 直接沿用那次结果，不再对同一包重复探活 —— 一次失步只花一帧做重协商。
+            if (!rats_done) {
+                uint8_t ats_probe[32];
+                int ats_probe_len = 0;
+                card_idle = isodep_rats(ats_probe, &ats_probe_len);
+                if (card_idle) {
+                    printf("\n[EPD PROBE] 直接 RATS 成功 (ATS len=%d, AGC=%u) -> 卡已退回 IDLE = 欠压自复位(brownout)\n",
+                           ats_probe_len, pn5180_get_agc());
+                } else {
+                    printf("\n[EPD PROBE] 直接 RATS 无应答 (AGC=%u) -> 卡不在 IDLE：可能储能耗尽或已离开天线\n",
+                           pn5180_get_agc());
+                }
             } else {
-                printf("\n[EPD PROBE] 直接 RATS 无应答 (AGC=%u) -> 卡不在 IDLE：可能储能耗尽或已离开天线\n",
-                       pn5180_get_agc());
+                printf("\n[EPD PROBE] 沿用本包已做的 RATS 结果 (card_idle=%d, AGC=%u)\n",
+                       card_idle ? 1 : 0, pn5180_get_agc());
             }
 
             // 【不再自适应加大块间隙】改成断点续传后，失步是"单次会话能量预算耗尽"的

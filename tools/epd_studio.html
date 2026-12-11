@@ -150,6 +150,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
 .progress-bar-fill{position:relative;width:0;height:100%;background:var(--primary);transition:width .3s ease;overflow:hidden;border-radius:99px}
 .progress-bar-fill::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.6),transparent);transform:translateX(-100%);animation:sheen 1.8s linear infinite}
 @keyframes sheen{to{transform:translateX(100%)}}
+.progress-warn{margin-top:9px;padding:9px 11px;border-radius:10px;font-size:11.5px;line-height:1.65;color:var(--text-main);background:color-mix(in srgb,var(--gold) 15%,transparent);border:1px solid color-mix(in srgb,var(--gold) 58%,transparent)}
 
 /* Desktop / any landscape: two-column workbench */
 @media (min-width:1025px),(orientation:landscape){
@@ -385,6 +386,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
       <div class="progress-panel" id="progress_panel">
         <div class="progress-text"><span id="prog_status">就绪: 等待图片上传</span><span id="prog_percent">0%</span></div>
         <div class="progress-bar-bg"><div class="progress-bar-fill" id="prog_fill"></div></div>
+        <div class="progress-warn" id="prog_warn" style="display:none"></div>
       </div>
       <button class="btn-primary" id="btn_upload" onclick="startUploadAndRefresh()">
         <div class="btn-primary-content">
@@ -1351,22 +1353,233 @@ function compressedLzo(raw) {
   return (compressed.length < literal.length) ? compressed : literal;
 }
 
+/* ---------------- LZO1X 解压器（只用于本地回环校验，不参与刷屏链路） ---------------- */
+// 借鉴 D4U-NFC-card-reader 的做法：每块压缩完立刻解压回比。
+// 压缩器一旦写错，本地当场报错，而不是等屏幕回 SW=6992 —— 那时半分钟已经白传了。
+// 本实现只覆盖 compressor 会产出的指令：M2/M3 匹配、首部/普通/尾部字面量、EOF(0x11 00 00)。
+function decompressLzo(src, expectedLen) {
+  const out = new Uint8Array(expectedLen);
+  const n = src.length;
+  let ip = 0;
+  let op = 0;
+  let t = 0;
+
+  const fail = (m) => { throw new Error('LZO 解压失败: ' + m); };
+  const needOut = (c) => { if (op + c > expectedLen) fail('输出越界'); };
+
+  const zeroLen = () => {
+    let v = 0;
+    while (ip < n && src[ip] === 0) { v += 255; ip++; }
+    if (ip >= n) fail('长度编码截断');
+    return v + src[ip++];
+  };
+  const lit = (c) => {
+    if (ip + c > n) fail('字面量截断');
+    needOut(c);
+    out.set(src.subarray(ip, ip + c), op);
+    ip += c;
+    op += c;
+  };
+  const copyMatch = (mPos, c) => {
+    if (mPos < 0 || mPos >= op) fail('回溯位置非法');
+    needOut(c);
+    for (let i = 0; i < c; i++) out[op + i] = out[mPos + i];
+    op += c;
+  };
+  const u16 = () => {
+    if (ip + 2 > n) fail('偏移截断');
+    const v = src[ip] | (src[ip + 1] << 8);
+    ip += 2;
+    return v;
+  };
+
+  let state = 'start';
+  let guard = 0;
+  for (;;) {
+    if (++guard > n * 4 + 64) fail('指令流不收敛');
+
+    if (state === 'start') {
+      if (n === 0) fail('空数据');
+      if (src[ip] > 17) {
+        t = src[ip++] - 17;
+        if (t < 4) { lit(t); state = 'matchNext'; continue; }
+        lit(t);
+        state = 'firstRun';
+        continue;
+      }
+      state = 'loop';
+      continue;
+    }
+
+    if (state === 'loop') {
+      if (ip >= n) fail('流未以 EOF 标记结束');
+      t = src[ip++];
+      if (t >= 16) { state = 'match'; continue; }
+      if (t === 0) t = 15 + zeroLen();
+      lit(t + 3);
+      state = 'firstRun';
+      continue;
+    }
+
+    if (state === 'firstRun') {
+      if (ip >= n) fail('匹配指令截断');
+      t = src[ip++];
+      if (t >= 16) { state = 'match'; continue; }
+      if (ip >= n) fail('短匹配偏移截断');
+      copyMatch(op - (1 + 0x0800) - (t >> 2) - (src[ip++] << 2), 3);
+      state = 'done';
+      continue;
+    }
+
+    if (state === 'match') {
+      let mPos;
+      let len;
+      if (t >= 64) {
+        if (ip >= n) fail('短匹配偏移截断');
+        mPos = op - 1 - ((t >> 2) & 7) - (src[ip++] << 3);
+        len = (t >> 5) + 1;
+      } else if (t >= 32) {
+        len = t & 31;
+        if (len === 0) len = 31 + zeroLen();
+        mPos = op - 1 - (u16() >> 2);
+        len += 2;
+      } else if (t >= 16) {
+        mPos = op - ((t & 8) << 11);
+        len = t & 7;
+        if (len === 0) len = 7 + zeroLen();
+        mPos -= (u16() >> 2);
+        if (mPos === op) break;
+        mPos -= 0x4000;
+        len += 2;
+      } else {
+        if (ip >= n) fail('短匹配偏移截断');
+        copyMatch(op - 1 - (t >> 2) - (src[ip++] << 2), 2);
+        state = 'done';
+        continue;
+      }
+      copyMatch(mPos, len);
+      state = 'done';
+      continue;
+    }
+
+    if (state === 'done') {
+      const c = src[ip - 2] & 3;
+      if (c !== 0) {
+        lit(c);
+        if (ip >= n) fail('匹配指令截断');
+        t = src[ip++];
+        state = 'match';
+        continue;
+      }
+      state = 'loop';
+      continue;
+    }
+
+    if (state === 'matchNext') {
+      if (ip >= n) fail('匹配指令截断');
+      t = src[ip++];
+      state = 'match';
+      continue;
+    }
+  }
+
+  if (op !== expectedLen) fail('长度不符 ' + op + '/' + expectedLen);
+  return out;
+}
+
+/* ---------------- D3 分包：常量与统计 ---------------- */
+const D3_PACKED_BYTES = (552 * 768) / 4;        // 105,984 字节，四色 2bpp
+const D3_BLOCK_SIZE = 2000;                     // 屏幕按 2000 字节解一块
+const D3_CHUNK_SIZE = 250;                      // 子包固定 250B，标签按此边界重组压缩流
+const D3_HEADER_BYTES = 7;                      // F0 D3 plane last len+2 block sub
+const D3_MAX_SUBPACKETS_PER_BLOCK = 256;        // 屏幕单块最多接受 256 段
+const D3_PACKET_WARN_THRESHOLD = 120;           // 超过即提示耗时风险（正常是 53 包）
+
+function buildUploadStats(packets, packedBytes) {
+  let payloadBytes = 0;
+  let totalBytes = 0;
+  let minPayload = Infinity;
+  let maxPayload = 0;
+  for (const pkt of packets) {
+    const payload = pkt.length - D3_HEADER_BYTES;
+    payloadBytes += payload;
+    totalBytes += pkt.length;
+    if (payload < minPayload) minPayload = payload;
+    if (payload > maxPayload) maxPayload = payload;
+  }
+  if (!packets.length) minPayload = 0;
+  return {
+    packedBytes,
+    payloadBytes,
+    totalBytes,
+    packetCount: packets.length,
+    minPayload,
+    maxPayload,
+    headerBytes: D3_HEADER_BYTES,
+    ratio: packedBytes > 0 ? payloadBytes / packedBytes : 0,
+  };
+}
+
+function formatBytesNum(value) {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function describeUploadStats(s) {
+  const parts = [`点阵 ${formatBytesNum(s.packedBytes)} 字节`];
+  if (s.ratio < 0.999) {
+    parts.push(`压缩后 ${formatBytesNum(s.payloadBytes)} 字节（占点阵 ${(s.ratio * 100).toFixed(1)}%）`);
+  } else {
+    parts.push(`未压缩，屏幕实收 ${formatBytesNum(s.payloadBytes)} 字节`);
+  }
+  parts.push(
+    `拆成 ${formatBytesNum(s.packetCount)} 个 D3 包，单包载荷 ${s.minPayload}~${s.maxPayload} 字节，` +
+    `含 ${s.headerBytes} 字节包头共 ${formatBytesNum(s.totalBytes)} 字节`
+  );
+  return '传屏数据：' + parts.join('；');
+}
+
+// 按实测块间隙估算传图耗时：500ms 充电间隙 + 约 20ms 应答。
+function estimateUploadSeconds(packetCount) {
+  return Math.round(packetCount * 0.52);
+}
+
 function buildD3Packets(packedImage) {
+  // 长度先卡死：尺寸不对就别往下算了，省得传到一半才发现少了半屏。
+  if (packedImage.length !== D3_PACKED_BYTES) {
+    throw new Error(`点阵长度异常：应为 ${D3_PACKED_BYTES} 字节，实际 ${packedImage.length}`);
+  }
   const packets = [];
-  const totalBlocks = Math.floor((packedImage.length + 1999) / 2000);
+  const totalBlocks = Math.ceil(packedImage.length / D3_BLOCK_SIZE);
 
   for (let block = 0; block < totalBlocks; block++) {
-    const offset = block * 2000;
-    const chunk = packedImage.subarray(offset, Math.min(offset + 2000, packedImage.length));
+    const offset = block * D3_BLOCK_SIZE;
+    const chunk = packedImage.subarray(offset, Math.min(offset + D3_BLOCK_SIZE, packedImage.length));
     const cChunk = compressedLzo(chunk);
 
-    const subCount = Math.floor((cChunk.length + 249) / 250);
+    // 回环校验：解压回来必须逐字节一致。不一致说明压缩器出错，
+    // 这一块发过去屏幕只会回 SW=6992（LZO 解压失败），不如现在就停下。
+    const back = decompressLzo(cChunk, chunk.length);
+    for (let i = 0; i < chunk.length; i++) {
+      if (back[i] !== chunk[i]) {
+        throw new Error(
+          `第 ${block + 1}/${totalBlocks} 块 LZO 回环校验失败（偏移 ${i}，压缩后 ${cChunk.length} 字节）`
+        );
+      }
+    }
+
+    const subCount = Math.ceil(cChunk.length / D3_CHUNK_SIZE);
+    if (subCount > D3_MAX_SUBPACKETS_PER_BLOCK) {
+      throw new Error(
+        `第 ${block + 1} 块压缩后 ${cChunk.length} 字节，需 ${subCount} 个子包，超过上限 ${D3_MAX_SUBPACKETS_PER_BLOCK}`
+      );
+    }
+
     for (let sub = 0; sub < subCount; sub++) {
-      const subOff = sub * 250;
-      const cnt = Math.min(250, cChunk.length - subOff);
+      const subOff = sub * D3_CHUNK_SIZE;
+      const cnt = Math.min(D3_CHUNK_SIZE, cChunk.length - subOff);
       const isLast = (subOff + cnt === cChunk.length) ? 1 : 0;
 
-      const pkt = new Uint8Array(7 + cnt);
+      const pkt = new Uint8Array(D3_HEADER_BYTES + cnt);
       pkt[0] = 0xF0;
       pkt[1] = 0xD3;
       pkt[2] = 0x00;
@@ -1374,7 +1587,7 @@ function buildD3Packets(packedImage) {
       pkt[4] = cnt + 2;
       pkt[5] = block;
       pkt[6] = sub;
-      pkt.set(cChunk.subarray(subOff, subOff + cnt), 7);
+      pkt.set(cChunk.subarray(subOff, subOff + cnt), D3_HEADER_BYTES);
       packets.push(pkt);
     }
   }
@@ -1425,6 +1638,8 @@ function startUploadAndRefresh() {
   progFill.style.background = 'var(--primary)';
   progFill.style.width = '5%';
   progPercent.textContent = '5%';
+  const warnReset = document.getElementById('prog_warn');
+  if (warnReset) { warnReset.style.display = 'none'; warnReset.textContent = ''; }
   progStatus.textContent = `本地图像引擎处理中 (${g_panel_type} 屏物理映射 + LZO1X压缩)...`;
   g_is_refreshing = true;
 
@@ -1439,13 +1654,36 @@ function startUploadAndRefresh() {
       // 2.5 按屏幕型号做物理行列映射 (A0 隔行半屏 / A1 直通)
       const mappedBytes = mapPanelType(packedBytes, g_panel_type);
 
-      // 3. 本地执行 LZO1X 压缩与 D3 APDU 分包生成
+      // 3. 本地执行 LZO1X 压缩与 D3 APDU 分包生成（含逐块回环校验）
       const d3Packets = buildD3Packets(mappedBytes);
+      const stats = buildUploadStats(d3Packets, mappedBytes.length);
       const combinedPayload = combineD3Packets(d3Packets);
+
+      // 传屏字节统计：压缩比异常是「包数暴涨 → 整轮超时」最早的信号
+      const statsLine = describeUploadStats(stats);
+      console.info('[EPD] ' + statsLine);
+
+      // 压缩率过低只警告、不阻断：传不传由用户判断
+      const warnEl = document.getElementById('prog_warn');
+      const estSec = estimateUploadSeconds(stats.packetCount);
+      if (stats.packetCount > D3_PACKET_WARN_THRESHOLD) {
+        const mins = Math.floor(estSec / 60);
+        const secs = estSec % 60;
+        warnEl.textContent =
+          `注意：这张图压缩后仍占点阵 ${(stats.ratio * 100).toFixed(0)}%，要拆成 ${stats.packetCount} 个分包` +
+          `（纯色、文字类图片通常只有 53 个）。按当前块间隙估算，传图约需 ${mins > 0 ? mins + ' 分 ' : ''}${secs} 秒，` +
+          `中途失效的概率很高。建议减少颜色层次，或先改用纯色、线稿、文字类图片。本次仍会继续发送。`;
+        warnEl.style.display = 'block';
+        console.warn('[EPD] 包数 ' + stats.packetCount + ' 超过警戒线 ' + D3_PACKET_WARN_THRESHOLD + '，预计耗时 ' + estSec + 's');
+      } else {
+        warnEl.style.display = 'none';
+      }
 
       progFill.style.width = '15%';
       progPercent.textContent = '15%';
-      progStatus.textContent = `本地计算完成 (${d3Packets.length} 个分包, ${combinedPayload.length} 字节)，正在下发至 ESP32...`;
+      progStatus.textContent =
+        `本地计算完成：${stats.packetCount} 包 / 屏幕实收 ${formatBytesNum(stats.payloadBytes)} 字节` +
+        `（点阵的 ${(stats.ratio * 100).toFixed(1)}%，约 ${estSec} 秒），正在下发至 ESP32...`;
 
       // 4. 直接通过 POST /upload_photo 下发至 ESP32 (Flash 0内存流式固化)
       const xhr = new XMLHttpRequest();
