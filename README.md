@@ -9,7 +9,7 @@
 </p>
 
 ---
-
+下载地址 https://github.com/sesame-foxes/3.98inch_NFC_EPD/releases/download/latest/epd-nfc-firmware.zip
 ## 项目亮点
 
 - **100% 纯无源射频供电**：
