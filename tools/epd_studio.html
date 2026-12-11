@@ -289,6 +289,9 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
             <button type="button" class="btn-solid" style="background:#eab308" title="纯黄" onclick="fillCanvasSolid('yellow')"></button>
             <button type="button" class="btn-solid btn-quad" title="四色底图 (左上红/右上黄/左下白/右下黑)" onclick="fillCanvasQuad()"></button>
           </div>
+          <button type="button" class="btn-secondary" style="width:100%;margin-top:10px" onclick="fillCanvasCalib()">
+            <svg class="i" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM4 12h16M12 4v16"/></svg>列标定图（一次测出屏幕列映射）
+          </button>
         </div>
       </section>
 
@@ -320,9 +323,9 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
           <div class="tune-row">
             <span class="tune-lbl">屏幕型号</span>
             <select id="s_panel" class="rot-select" onchange="onPanelTypeChange()">
-              <option value="A1">A1 屏（直通 · A1 屏实测正常）</option>
-              <option value="A0" selected>A0 屏 · 候选1（后半倒序 + 前半原样）</option>
-              <option value="A0x">A0 屏 · 候选2（前半原样 + 后半倒序）</option>
+              <option value="A1">A1 屏（直通 · 实测正常）</option>
+              <option value="A0" selected>A0 屏（前半倒序 + 后半原序）</option>
+              <option value="A0x">A0 屏 · 参考交错公式（本机未通过 · 留档）</option>
             </select>
           </div>
           <div class="tune-row">
@@ -756,6 +759,66 @@ function fillCanvasQuad() {
   img.src = c.toDataURL('image/png');
 }
 
+/* ---------------- 列标定图：一次刷写测出屏幕真实列映射 ---------------- */
+// 设计目标：让"每一列数据最终显示在屏幕哪个位置"可以从肉眼反解，不再靠猜公式。
+// 图面 552×768，与竖屏画布 1:1，不缩放不裁剪：
+//   12 个列区块（每块 46 列），块内大字 = 区块序号 0..11，下方小字 = 该块起始列号
+//   顶部左半段黑条（0..275 列）→ 判断"左半数据"落到屏幕哪一侧
+//   左上角黑方块            → 方向角标：出现在右上=左右镜像，左下=上下翻转，右下=180°
+// 用法：点击后型号会临时切到 A1（直通），屏幕的固有列变换才会原样暴露出来。
+function fillCanvasCalib() {
+  const CW = 552, CH = 768, N = 12, BW = CW / N;   // 每块 46 列
+  const c = document.createElement('canvas');
+  c.width = CW; c.height = CH;
+  const x = c.getContext('2d');
+
+  x.fillStyle = '#ffffff';
+  x.fillRect(0, 0, CW, CH);
+  x.fillStyle = '#000000';
+  x.textAlign = 'center';
+  x.textBaseline = 'middle';
+
+  for (let i = 0; i < N; i++) {
+    const x0 = i * BW;
+    // 区块分隔竖线
+    x.fillRect(Math.round(x0) - 1, 96, 2, 576);
+    // 区块序号（大字）
+    x.font = 'bold 44px "Helvetica Neue",Arial,sans-serif';
+    x.fillText(String(i), x0 + BW / 2, 320);
+    // 该块起始列号（小字）
+    x.font = '18px "Helvetica Neue",Arial,sans-serif';
+    x.fillText(String(Math.round(x0)), x0 + BW / 2, 372);
+  }
+
+  // 左右方向标记：L 在最左块，R 在最右块（置于底部，避免压住数字）
+  x.font = 'bold 40px "Helvetica Neue",Arial,sans-serif';
+  x.fillText('L', BW / 2, 640);
+  x.fillText('R', CW - BW / 2, 640);
+
+  // 顶部左半黑条：前半 276 列专属标记
+  x.fillRect(0, 40, 276, 14);
+  x.font = 'bold 20px "Helvetica Neue",Arial,sans-serif';
+  x.textAlign = 'left';
+  x.fillText('HALF-A', 8, 76);
+
+  // 左上角方向角标
+  x.fillRect(0, 0, 46, 46);
+
+  const img = new Image();
+  img.onload = () => {
+    g_source_img = img;
+    g_source_file = { name: '列标定图_552x768.png' };
+    const sel = document.getElementById('s_panel');
+    if (sel && sel.value !== 'A1') {          // 标定必须直通，否则测到的是我们的公式
+      sel.value = 'A1';
+      onPanelTypeChange();
+    }
+    document.getElementById('img_info').textContent = '标定图 552×768（型号已切 A1 直通）';
+    setFit('contain');
+  };
+  img.src = c.toDataURL('image/png');
+}
+
 /* ---------------- 文件拖拽与选择 ---------------- */
 const dropZone = document.getElementById('drop_zone');
 const fileInput = document.getElementById('file_input');
@@ -1087,20 +1150,23 @@ function packCodes(codes) {
      （块 n <- final 第 551-n 列）—— 两次抵消，块 n 里装的正是画布第 n 列。
      所以 A1 屏物理列与画布列一一对应，直通即正位。
 
-   A0 屏的实测事实（都用文字图测，勿用方块图）：
-     1) 原交错公式（两场隔行）：完整，但"镜像 + 左右两半对调"
-     2) 全反转 out[q]=in[551-q] ：左半正常、右半镜像
-   第 2 条是唯一可靠的初值：左半已正确，只需把右半再翻一次。
+   A0 屏的实测锚点（08:2x，用户做的关键实验）：
+     把【A1 直通数据】刷进 A0 屏，屏幕呈现「左右两个画面：左 = 镜像，右 = 正相」。
+   这个实验的价值在于它把"我们的公式"完全排除：输入就是最干净的直通数据，
+   因此屏幕上看到的就是【屏幕自身的固有列变换】：
+       视觉左区第 v 列 (v=0..275)  <- 输入块 (275 - v)
+       视觉右区第 v 列 (v=276..551) <- 输入块 v
+   也就是说 A0 屏的两个半区扫描方向相反（左区自右向左，右区自左向右）。
+   据此反解，要让视觉列 v 显示目标列 v：
+       out[0..275]   = reverse(in[0..275])    前半倒序
+       out[276..551] = in[276..551]           后半原序
+   → 这就是 A0 分支的主推公式（reverse(A) ++ B）。
 
-   注意：不要再试图用某个"面板物理模型"去推公式。脚本里试过几种模型，
-   结果互相矛盾（说明这块屏的列排布不是简单置换），推出来的都是自我循环。
-   正确做法是用实测现象做增量修正：
-       候选1（主推）= 全反转的基础上，后半再倒序  => reverse(B) ++ A
-       候选2（备选）= 左半完全不动，只把后半倒序  => A ++ reverse(B)
-   两档都在 UI 里，切档即刻生效（映射在浏览器端，不需要重烧固件）。
-
-   历史教训：
-     - 刷方块图验证映射等于没验证（方块对翻转/交错重排免疫）。
+   历史教训（血泪，不要再犯）：
+     - 刷方块图验证映射等于没验证（方块对翻转/交错重排全部免疫）。
+     - 不要用"想当然的面板模型"推公式。试过 5 轮：全反转、画布镜像、
+       reverse(B)++A、A++reverse(B)、参考交错，全错。真正定下来靠的是上面那个
+       "用直通数据测屏幕固有变换"的实验 + 一张列标定图。
      - A1 屏与 A0 屏的结论不可互套。A1 分支保持直通，不要动。
 ------------------------------------------------------------ */
 function mapPanelType(packedBytes, panelType) {
@@ -1114,13 +1180,19 @@ function mapPanelType(packedBytes, panelType) {
     packedBytes.subarray(srcIdx * stride, (srcIdx + 1) * stride), dstIdx * stride);
 
   if (panelType === 'A0x') {
-    // 候选2：A ++ reverse(B) —— 左半沿用原样，只把后半倒序
-    for (let q = 0; q < half; q++) copy(q, q);                       // A 原样 -> 前半
-    for (let q = 0; q < half; q++) copy(blocks - 1 - q, half + q);   // reverse(B) -> 后半
+    // 备选：参考实现的交错公式（另一批面板用，本机未验证通过）
+    for (let row = 0; row < blocks; row++) {
+      const target = row < half ? (2 * row) : (2 * blocks - 1 - 2 * row);
+      copy(row, target);
+    }
   } else {
-    // 候选1（主推）：reverse(B) ++ A —— 相当于在"全反转"基础上把后半再翻一次
-    for (let q = 0; q < half; q++) copy(blocks - 1 - q, q);          // reverse(B) -> 前半
-    for (let q = 0; q < half; q++) copy(q, half + q);                // A 原样 -> 后半
+    // A0（主推）：前半倒序 + 后半正序
+    // 依据 = 用户实测锚点：把 A1 直通数据刷到 A0 屏，屏幕呈现
+    //   「左半区 = 镜像」+「右半区 = 正相」
+    // 反解得屏幕固有变换：视觉左区第 v 列 <- 输入块 (275-v)，视觉右区第 v 列 <- 输入块 v
+    // 要让视觉列 v 显示目标列 v，必须令前 276 块倒序送出，后 276 块保持原序。
+    for (let q = 0; q < half; q++) copy(half - 1 - q, q);            // reverse(A) -> 前半
+    for (let q = half; q < blocks; q++) copy(q, q);                  // B 原样 -> 后半
   }
   return out;
 }
