@@ -1,8 +1,14 @@
 name: Build ESP32-C3 NFC EPD Firmware
 
+# 【发布策略：只有 v* tag 才发 Release】
+#   推 main/master      -> 只构建 + 上传 Actions artifact（90 天），不动 Release
+#   推 v* tag（v1.0.0）  -> 构建 + 发布该 tag 对应的 Release（下载链接长期有效）
+#   PR / 手动触发       -> 只构建校验，不发布
+# 这样可以随便往 main 推中间态，Release 列表只留真正的版本节点。
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -23,6 +29,21 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # tag 触发的 push 事件里没有 github.event.head_commit（那是分支推送才有的字段），
+      # 所以 Release 正文要用的 commit / 时间必须自己取。
+      # 容器内 git 会因目录所有者不同报 dubious ownership，用 safe.directory='*' 绕过；
+      # 取不到就退回 GITHUB_SHA / 当前 UTC 时间，绝不因此中断构建。
+      - name: Collect commit metadata
+        id: meta
+        run: |
+          sha=$(git -c safe.directory='*' rev-parse --short=7 HEAD 2>/dev/null || true)
+          if [ -z "$sha" ]; then sha=$(printf '%s' "${GITHUB_SHA}" | cut -c1-7); fi
+          iso=$(git -c safe.directory='*' log -1 --format=%cI 2>/dev/null || true)
+          if [ -z "$iso" ]; then iso=$(date -u +%Y-%m-%dT%H:%M:%SZ); fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "date=${iso}" >> "$GITHUB_OUTPUT"
+          echo "commit=${sha} @ ${iso}"
 
       - name: Select ESP32-C3 target
         working-directory: firmware
@@ -57,26 +78,27 @@ jobs:
           path: artifacts/
           retention-days: 90
 
-      # 滚动发布：只维护一条 latest，每次 main 推送后覆盖更新。
-      # 优点：下载链接固定、免登录、永不过期；缺点：不留历史版本
-      # （历史版本用 Actions 里的 artifact 回溯，保留 90 天）。
-      # 先清掉上一次的资产，否则散文件会在同一条 release 里越积越多
+      # 发布：只有 v* tag 才走这里。main 推送只留 artifact，不再滚动覆盖 Release。
+      # tag 是命名空间的唯一版本号，下载链接 /releases/download/v1.0.0/xxx.zip 永久有效，
+      # 也方便"这块板烧的是哪一版"回溯 —— 与开机 [BUILD] 打印的 commit 一一对应。
+      # 同一 tag 重复推送时 softprops 会更新已有 Release，不会产生重复条目；
+      # 上传前先清同名资产，避免旧产物与新产物并存。
       - name: Clear previous release assets
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash tools/clear_release_assets.sh
+        run: bash tools/clear_release_assets.sh "${GITHUB_REF_NAME}"
 
-      - name: Publish latest release
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+      - name: Publish release for tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: ESP32-C3 NFC EPD 固件 · latest
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }} · ESP32-C3 NFC EPD 固件
           make_latest: true
           body: |
-            **commit** `${{ github.sha }}`
-            构建 #${{ github.run_number }} · ${{ github.event.head_commit.timestamp }}
+            **版本** `${{ github.ref_name }}` · **commit** `${{ steps.meta.outputs.sha }}`
+            构建 #${{ github.run_number }} · 提交时间 ${{ steps.meta.outputs.date }}
 
             **下载 `epd-nfc-firmware.zip` 解压即可**，内含：
 
@@ -91,8 +113,11 @@ jobs:
             （Windows 也可直接双击 `flash_firmware.bat`）。
 
             开机横幅会打印 `[BUILD] commit=xxxxxxx`，烧完先核对这行，
-            避免"以为烧的是新版其实是旧版"。
+            确认与上面的 commit 一致，避免"以为烧的是新版其实是旧版"。
 
-            这是滚动更新的 latest，每次 main 推送覆盖。要回退旧版本，
-            用 Actions 里对应构建的 artifact（保留 90 天），或本地 checkout 该 commit 重编。
+            固定下载地址（可长期引用）：
+            `https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/epd-nfc-firmware.zip`
+
+            未打 tag 的中间提交不会出现在这里，需要它们请到 Actions 里取
+            对应构建的 artifact（保留 90 天）。
           files: epd-nfc-firmware.zip
