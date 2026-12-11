@@ -320,8 +320,9 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
           <div class="tune-row">
             <span class="tune-lbl">屏幕型号</span>
             <select id="s_panel" class="rot-select" onchange="onPanelTypeChange()">
-              <option value="A1" selected>A1 屏（直通 · 本机实测正常）</option>
-              <option value="A0">A0 屏（隔行映射 · 另一批面板，本机不适用）</option>
+              <option value="A1">A1 屏（直通 · A1 屏实测正常）</option>
+              <option value="A0" selected>A0 屏 · 候选1（后半倒序 + 前半原样）</option>
+              <option value="A0x">A0 屏 · 候选2（前半原样 + 后半倒序）</option>
             </select>
           </div>
           <div class="tune-row">
@@ -430,12 +431,11 @@ const ATKINSON_OFFSETS = [
 
 // 核心画布与参数状态
 let g_screen_rot = 1; // 0: 横屏0°, 1: 竖屏90° (默认), 2: 倒置横屏180°, 3: 反向竖屏270°
-let g_panel_type = 'A1'; // 屏幕型号: 'A1' 直通（本机唯一正确档位）, 'A0' 隔行映射（另一批面板）
-                         // 【2026-12-11 07:5x 更正】07:0x 那条"A1 会压成半幅、A0 才正确"的判断是错的：
-                         // 当时刷的是方块图，方块对翻转/交错重排免疫，看不出问题。用户多次实测
-                         // 本机选 A1 一直正常；选 A0 才出现镜像/左右对调/左右两幅。
-                         // tools/verify_mapping.py 复核：A1 直通 100%（恒等），A0 参考公式 50%。
-                         // 默认已改回 A1，A0 仅保留给另一批排布的面板。
+let g_panel_type = 'A0'; // 屏幕型号:
+                         //   'A1'  直通 —— A1 屏用，实测一直正常，分支不要动
+                         //   'A0'  A0 屏候选1：后半倒序 + 前半正序（当前主推）
+                         //   'A0x' A0 屏候选2：前半正序 + 后半倒序（备选）
+                         // 映射全部在浏览器端完成，切档即刻生效，不需要重烧固件。
 let g_W = 552;
 let g_H = 768;
 
@@ -1076,36 +1076,51 @@ function packCodes(codes) {
    输入/输出均为 105984 字节 = 552 个"列块" x 192 字节/块
    （每块是一个物理列的垂直数据：768 行 / 4 行一字节）
 
-   【2026-12-11 07:5x 结论 —— 本机必须用 A1，A0 不适用于这块屏】
+   【2026-12-11 07:5x 背景 —— 两块屏，A1 档与 A0 档互不干扰】
+   用户手上有 A0、A1 两种型号的屏：
+     - A1 屏选 A1 档：从一开始就正常，A1 分支因此保持直通，不要动。
+     - A0 屏选 A0 档：画面完整但左右镜像，一直在修的就是这条。
 
-   依据：用户反复实测，本机这块屏【选 A1 直通画面一直正确】。A1 分支因此
-   保持原样 return packedBytes，任何重排都会把已经正确的画面改坏。
+   A1 为什么直通即正位（已复核，tools/verify_mapping.py A1=100%）：
+     mapCanvasToPhysicalCodes（g_screen_rot=1）先反转画布列一次
+     （final[X][Y] = canvas[551-X][767-Y]），packCodes 再反转一次
+     （块 n <- final 第 551-n 列）—— 两次抵消，块 n 里装的正是画布第 n 列。
+     所以 A1 屏物理列与画布列一一对应，直通即正位。
 
-   为什么 A1 直通就是对的（而不是"少了一步重排"）：
-     mapCanvasToPhysicalCodes 用 g_screen_rot=1（竖屏 90°）把画布翻成
-     final[X][Y] = canvas[551-X][767-Y]；packCodes 再按块 n <- final 第 551-n 列
-     取证。两步叠加后，块 n 里装的正是 canvas 第 n 列的数据 —— 物理列与画布列
-     一一对应，直通即正位。所以这块屏不需要 A0 那种"两场隔行"重排。
+   A0 屏的实测事实（都用文字图测，勿用方块图）：
+     1) 原交错公式（两场隔行）：完整，但"镜像 + 左右两半对调"
+     2) 全反转 out[q]=in[551-q] ：左半正常、右半镜像
+   第 2 条是唯一可靠的初值：左半已正确，只需把右半再翻一次。
 
-   A0 分支（下面保留参考实现的原始公式）只对"前一半行->偶数行、后一半行->奇数行"
-   的另一批面板成立。本机实测该档任何公式都会出现镜像/左右对调/左右两幅，
-   属于面板排布不匹配，不是公式能修好的。UI 默认值和文案已相应更正。
+   注意：不要再试图用某个"面板物理模型"去推公式。脚本里试过几种模型，
+   结果互相矛盾（说明这块屏的列排布不是简单置换），推出来的都是自我循环。
+   正确做法是用实测现象做增量修正：
+       候选1（主推）= 全反转的基础上，后半再倒序  => reverse(B) ++ A
+       候选2（备选）= 左半完全不动，只把后半倒序  => A ++ reverse(B)
+   两档都在 UI 里，切档即刻生效（映射在浏览器端，不需要重烧固件）。
 
-   历史教训（避免再重复）：
-     - 07:1x 因为刷方块图（对水平翻转、交错重排免疫），误判"A0 正确"，
-       把 UI 默认从 A1 改成 A0 —— 之后所有镜像问题都是这一改带来的。
-     - 之后又在 A0 公式上连改两轮（画布镜像、全反转），都是错上加错。
-     - 验证屏幕映射必须用带文字或箭头的【不对称】图案。
+   历史教训：
+     - 刷方块图验证映射等于没验证（方块对翻转/交错重排免疫）。
+     - A1 屏与 A0 屏的结论不可互套。A1 分支保持直通，不要动。
 ------------------------------------------------------------ */
 function mapPanelType(packedBytes, panelType) {
-  if (panelType === 'A1') return packedBytes;
-  // A0：参考实现原始公式（另一批面板用），本机不适用
-  const rows = 552;
+  if (panelType === 'A1') return packedBytes;   // A1 屏：直通，已实测正常，不要动
+
+  const blocks = 552;
+  const half = 276;
   const stride = 192; // 768 / 4
   const out = new Uint8Array(packedBytes.length);
-  for (let row = 0; row < rows; row++) {
-    const target = row < rows / 2 ? (2 * row) : (2 * rows - 1 - 2 * row);
-    out.set(packedBytes.subarray(row * stride, (row + 1) * stride), target * stride);
+  const copy = (srcIdx, dstIdx) => out.set(
+    packedBytes.subarray(srcIdx * stride, (srcIdx + 1) * stride), dstIdx * stride);
+
+  if (panelType === 'A0x') {
+    // 候选2：A ++ reverse(B) —— 左半沿用原样，只把后半倒序
+    for (let q = 0; q < half; q++) copy(q, q);                       // A 原样 -> 前半
+    for (let q = 0; q < half; q++) copy(blocks - 1 - q, half + q);   // reverse(B) -> 后半
+  } else {
+    // 候选1（主推）：reverse(B) ++ A —— 相当于在"全反转"基础上把后半再翻一次
+    for (let q = 0; q < half; q++) copy(blocks - 1 - q, q);          // reverse(B) -> 前半
+    for (let q = 0; q < half; q++) copy(q, half + q);                // A 原样 -> 后半
   }
   return out;
 }

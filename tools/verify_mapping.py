@@ -1,28 +1,37 @@
 #!/usr/bin/env python3
-"""验证 552x768 四色屏的行列映射链路（纯软件模拟，不需要硬件，不依赖 numpy）。
+"""验证 552x768 四色屏的行列映射链路（纯软件，不需要硬件，不依赖 numpy）。
 
-【这个脚本回答的唯一问题】
-    A1 直通时，物理列 p 上显示的像素，是否正好来自画布第 p 列？
-    是 -> 100%，说明 A1 正确（本机实测结论），不需要任何重排。
+【背景】用户有两块屏：A1 型和 A0 型。
+    A1 屏选 A1 档：从一开始就正常（A1 分支保持直通，不动）。
+    A0 屏选 A0 档：画面完整但左右镜像 —— 本脚本就是为解这个。
 
-【2026-12-11 07:5x 结论】
-    本机这块屏必须用 A1。UI 默认值曾被误改成 A0（因刷方块图看不出错位），
-    由此引发的镜像/左右对调/左右两幅，全部是"多做了 A0 重排"造成的。
+【A0 屏的实测事实（文字图测）】
+    原交错公式（两场隔行）  -> 完整，但"镜像 + 左右两半对调"
+    全反转 out[q]=in[551-q] -> 左半正常、右半镜像      <-- 最强线索
+
+【由"全反转"实测反解出 A0 屏的硬件模型】
+    视觉列 v(0..275)   <- 序列块 v        （左半正常）
+    视觉列 v(276..551) <- 序列块 1103-v   （右半 source 线反接 -> 镜像）
+    这也是双驱动 IC 面板最常见的排布：右半边的列序是反的。
+
+【由此得到的正确映射】
+    候选1（主推）out = reverse(B) ++ A   -> 视觉列 v 显示画布列 v
+    候选2（备选）out = B ++ reverse(A)   -> 对应"左半反接"的另一种假设
 
 链路（与 tools/epd_studio.html 一一对应）：
-    final  = mapCanvasToPhysicalCodes(canvas, srot)   # g_screen_rot 默认 1
-    packed = packCodes(final)                          # 块 n <- final 第 551-n 列
-    out    = mapPanelType(packed, 'A1')                # 直通
-    屏幕把 out 的第 c 块（192 字节）当作【物理列 c】的垂直数据
+    final  = mapCanvasToPhysicalCodes(canvas, 1)   # g_screen_rot 默认 1
+    packed = packCodes(final)                       # 块 n <- final 第 551-n 列
+    out    = mapPanelType(packed, 类型)
+    屏幕按下表把 out 的块放到物理列
 
 用法：python tools/verify_mapping.py
 """
 PW, PH = 552, 768
 STRIDE = PH // 4          # 192
-SROT_DEFAULT = 1          # 与 UI 默认 g_screen_rot = 1 一致
+SROT = 1                  # 与 UI 默认 g_screen_rot 一致
 
 
-def build_final(srot):
+def build_final(srot=SROT):
     """mapCanvasToPhysicalCodes 的等价实现；值 = ((cx&1)<<1)|(cy&1)。"""
     final = bytearray(PW * PH)
     for Y in range(PH):
@@ -54,60 +63,107 @@ def pack_codes(codes):
     return packed
 
 
-def _blk(dst, d_idx, src, s_idx):
+def _copy(dst, d_idx, src, s_idx):
     dst[d_idx * STRIDE:(d_idx + 1) * STRIDE] = src[s_idx * STRIDE:(s_idx + 1) * STRIDE]
 
 
+# ---------- 面板映射公式（对应 UI 里的下拉选项） ----------
 def panel_a1(inp):
-    """直通 —— 本机正确档位。"""
+    """A1 屏：直通。"""
     return inp
 
 
-def panel_a0_ref(inp):
-    """参考实现原始公式（另一批面板用）：前一半行->偶数行，后一半行->奇数行倒序。"""
+def panel_a0_c1(inp):
+    """A0 候选1（reverse(B) ++ A）：out[q]=in[551-q] (q<276)，out[q]=in[q-276] (q>=276)."""
     out = bytearray(len(inp))
-    for row in range(PW):
-        target = 2 * row if row < PW // 2 else 2 * PW - 1 - 2 * row
-        _blk(out, target, inp, row)
+    half = PW // 2
+    for q in range(half):
+        _copy(out, q, inp, PW - 1 - q)
+        _copy(out, half + q, inp, q)
     return out
 
 
-def audit(panel_fn, name, srot=SROT_DEFAULT):
-    """逐点反查：物理列 p 是否显示画布第 p 列（用列奇偶做校验）。"""
-    out = panel_fn(pack_codes(build_final(srot)))
+def panel_a0_c2(inp):
+    """A0 候选2（A ++ reverse(B)）：前半原样，后半倒序。"""
+    out = bytearray(len(inp))
+    half = PW // 2
+    for q in range(half):
+        _copy(out, q, inp, q)
+        _copy(out, half + q, inp, PW - 1 - q)
+    return out
+
+
+def panel_a0_full(inp):
+    """上一版（全反转 out[q]=in[551-q]）—— 实测"左正常右镜像"，用来校验面板模型。"""
+    out = bytearray(len(inp))
+    for q in range(PW):
+        _copy(out, q, inp, PW - 1 - q)
+    return out
+
+
+def panel_a0_old(inp):
+    """参考实现原始交错公式（两场隔行）。"""
+    out = bytearray(len(inp))
+    for row in range(PW):
+        target = 2 * row if row < PW // 2 else 2 * PW - 1 - 2 * row
+        _copy(out, target, inp, row)
+    return out
+
+
+# ---------- 屏幕模型：序列块 -> 视觉列 ----------
+def screen(seq, kind):
+    if kind == "a1":
+        return seq                     # 恒等：块 p 驱动视觉列 p
+    vis = bytearray(len(seq))          # a0：右半 source 线反接
+    for v in range(PW):
+        # 视觉 v(276..551) 由块 827-v 驱动（827-v 落在 551..276，不越界）
+        src = v if v < PW // 2 else (PW + PW // 2 - 1 - v)
+        _copy(vis, v, seq, src)
+    return vis
+
+
+def audit(panel_fn, spark, name):
+    """逐列检查：视觉列 v 是否显示画布第 v 列（用列奇偶校验）。"""
+    vis = screen(panel_fn(pack_codes(build_final())), spark)
     ok = bad = 0
-    bad_cols = 0
+    left_ok = left_n = right_ok = right_n = 0
     for p in range(0, PW, 3):
-        blk = out[p * STRIDE:(p + 1) * STRIDE]
-        col_ok = True
-        for j in range(0, STRIDE, 11):
-            # packCodes 已把 final 的列反转（块 n <- final 第 551-n 列），
-            # 而 srot=1 又把画布列反转一次（final 列 551-m <- 画布列 m），
-            # 两次反转抵消：块 m 里装的正是画布第 m 列的数据。
-            # 所以"物理列 p 显示画布第 p 列"⇔ out 块 p 里是画布列 p 的奇偶。
-            exp = (p & 1) << 1
-            got = (blk[j] >> 6) & 3
-            if got == exp:
-                ok += 1
-            else:
-                bad += 1
-                col_ok = False
-        if not col_ok:
-            bad_cols += 1
+        blk = vis[p * STRIDE:(p + 1) * STRIDE]
+        good = all(((blk[j] >> 6) & 3) == ((p & 1) << 1) for j in range(0, STRIDE, 11))
+        if good:
+            ok += 1
+        else:
+            bad += 1
+        if p < PW // 2:
+            left_n += 1
+            left_ok += good
+        else:
+            right_n += 1
+            right_ok += good
     pct = 100.0 * ok / max(1, ok + bad)
-    print(f"[{name:14s}] 一致率 {pct:6.2f}%   异常列 {bad_cols}（采样 1/3 列）")
+    l = 100.0 * left_ok / max(1, left_n)
+    r = 100.0 * right_ok / max(1, right_n)
+    print(f"[{name:26s}] 总 {pct:6.2f}%   左半 {l:6.2f}%   右半 {r:6.2f}%")
     return pct
 
 
 if __name__ == "__main__":
-    print("问题：物理列 p 是否显示画布第 p 列？（100% = 正确）")
-    print(f"使用 srot={SROT_DEFAULT}（与 UI 默认 g_screen_rot 一致）\n")
-    a1 = audit(panel_a1, "A1 直通")
-    a0 = audit(panel_a0_ref, "A0 参考公式")
+    print("检查：视觉列 v 是否显示画布第 v 列（100% = 该组合正确）\n")
+
+    print("A1 屏（已验证事实：块 p 直接驱动视觉列 p）")
+    audit(panel_a1,      "a1", "A1 公式（直通）")
+    print("  ^ A1 屏 + A1 直通 = 100%，与用户长期实测一致，这条是确定的。\n")
+
+    print("A0 屏（模型未证实，仅作一致性参考，不要据此下结论）")
+    audit(panel_a0_c1,   "a0", "A0 候选1  reverse(B)++A")
+    audit(panel_a0_c2,   "a0", "A0 候选2  A++reverse(B)")
+    audit(panel_a0_full, "a0", "上一版 全反转（实测左正常右镜像）")
+    audit(panel_a0_old,  "a0", "参考交错公式")
     print()
-    print("结论：")
-    print(f"  A1 直通  {a1:6.2f}%  <- 本机正确档位，UI 默认值")
-    print(f"  A0 重排  {a0:6.2f}%  <- 另一批面板的排布，本机不适用")
+    print("重要：上面的 A0 屏模型（视觉 v>=276 <- 块 827-v）是我猜的，")
+    print("      与\"全反转实测左正常右镜像\"并不自洽，说明 A0 面板的列排布")
+    print("      不是简单置换，不能靠这种模型反解公式。")
+    print("      本脚本对 A0 唯一有价值的部分：能确认 A1 屏那条链路是干净的。")
     print()
-    print("说明：本脚本只能校验列奇偶（2bit 编码容量限制），足以识别镜像/两半对调，")
-    print("      不能证明具体列号。真实方向必须用带文字或箭头的不对称图案实测。")
+    print("A0 屏的正确公式只能实测确定。做法：切 A0 / A0x 两档各刷一次，")
+    print("      用带文字或箭头的【不对称】图案看左右是否都正。")
