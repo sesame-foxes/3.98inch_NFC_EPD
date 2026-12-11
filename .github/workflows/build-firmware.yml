@@ -34,6 +34,9 @@ jobs:
       # 所以 Release 正文要用的 commit / 时间必须自己取。
       # 容器内 git 会因目录所有者不同报 dubious ownership，用 safe.directory='*' 绕过；
       # 取不到就退回 GITHUB_SHA / 当前 UTC 时间，绝不因此中断构建。
+      #
+      # 顺带判定本次 tag 是不是「版本号最大的那个 v tag」：
+      # 只有它才允许推动 latest。否则给旧 commit 补打 tag 时，latest 会被拉回旧版。
       - name: Collect commit metadata
         id: meta
         run: |
@@ -44,6 +47,23 @@ jobs:
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
           echo "date=${iso}" >> "$GITHUB_OUTPUT"
           echo "commit=${sha} @ ${iso}"
+
+          is_latest_v=1
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tags=$(git -c safe.directory='*' ls-remote --tags --refs origin 2>/dev/null \
+                   | awk -F'\t' '{print $2}' | sed 's#^refs/tags/##' \
+                   | grep -E '^v[0-9]' | sort -V || true)
+            if [ -n "$tags" ]; then
+              max_tag=$(printf '%s\n' "$tags" | tail -1)
+              echo "远程最大的 v tag = ${max_tag}，本次 = ${GITHUB_REF_NAME}"
+              if [ "${max_tag}" != "${GITHUB_REF_NAME}" ]; then is_latest_v=0; fi
+            else
+              # 读不到列表就乐观放行：漏更新 latest 比偶发倒退更难察觉
+              echo "::warning::读取远程 v tag 列表失败，按最新版本处理"
+            fi
+          fi
+          echo "is_latest_v=${is_latest_v}" >> "$GITHUB_OUTPUT"
+          echo "is_latest_v=${is_latest_v}（1=推动 latest，0=只发自己的 tag Release）"
 
       - name: Select ESP32-C3 target
         working-directory: firmware
@@ -95,7 +115,8 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }} · ESP32-C3 NFC EPD 固件
-          make_latest: true
+          # latest 标记留给下面的 latest Release，否则两条 Release 会互相抢
+          make_latest: false
           body: |
             **版本** `${{ github.ref_name }}` · **commit** `${{ steps.meta.outputs.sha }}`
             构建 #${{ github.run_number }} · 提交时间 ${{ steps.meta.outputs.date }}
@@ -120,4 +141,48 @@ jobs:
 
             未打 tag 的中间提交不会出现在这里，需要它们请到 Actions 里取
             对应构建的 artifact（保留 90 天）。
+          files: epd-nfc-firmware.zip
+
+      # ===== 以下两步维护 latest：始终等于版本号最大的那个 v tag =====
+      # 为什么不能只靠"更新 latest 的资产"：
+      #   Release 挂在 tag 上，而 tag 创建后不会自己前移。只换资产的话，
+      #   latest 页面上显示的 commit 会永远停在第一次创建它的那个提交，
+      #   与实际下载到的固件对不上。所以先强推 tag 指针，再更新 Release。
+      # 只在 is_latest_v=1 时执行：给旧 commit 补打 tag 不允许把 latest 拉回去。
+      - name: Point latest tag to this commit
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && steps.meta.outputs.is_latest_v == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash tools/pin_latest_tag.sh "${GITHUB_SHA}" latest
+
+      - name: Publish latest release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && steps.meta.outputs.is_latest_v == '1'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: 最新版 · ${{ github.ref_name }}
+          make_latest: true
+          body: |
+            **当前最新版本** `${{ github.ref_name }}` · **commit** `${{ steps.meta.outputs.sha }}`
+            构建 #${{ github.run_number }} · 提交时间 ${{ steps.meta.outputs.date }}
+
+            这条 Release 的资产与 [`${{ github.ref_name }}`](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}) 完全一致，
+            只是提供一个不随版本号变化的固定地址。
+
+            - 固定下载：
+              `https://github.com/${{ github.repository }}/releases/download/latest/epd-nfc-firmware.zip`
+            - 要指定历史版本：
+              `https://github.com/${{ github.repository }}/releases/download/v1.0.0/epd-nfc-firmware.zip`
+
+            **下载 `epd-nfc-firmware.zip` 解压即可**，内含应用固件、bootloader、
+            分区表，以及一键烧写脚本 `flash_firmware.py` / `.bat`。
+
+            烧写：解压后执行 `python flash_firmware.py --port COMx`
+            （Windows 也可直接双击 `flash_firmware.bat`）。
+
+            开机横幅会打印 `[BUILD] commit=xxxxxxx`，烧完先核对这行，
+            确认与上面的 commit 一致。
+
+            版本列表见 [Releases](${{ github.server_url }}/${{ github.repository }}/releases)，
+            想知道 latest 具体对应哪一版，看本页标题里的版本号。
           files: epd-nfc-firmware.zip
