@@ -783,10 +783,15 @@ static void nfc_refresh_worker_task(void *pvParameters)
     //   先能应答后失联 -> 刷新跑了一小段被中断（能量/时序问题）
     //   出现 00(IDLE)  -> 刷新几秒内就走完了，画面没变是帧缓存/映射的问题
     // 采样只要 1 秒：结论已稳定，再多等纯属白等（整幅刷新实测约 35s，每秒都在账上）。
-    if (d4_rc == 1) {
-        printf("\n[Stage 5.1] 锁定闪屏瞬间：200ms 粒度连探 1 秒（起点＝D4 刚回 9000）...\n");
+    //
+    // 【诊断开关】EPD_D4_POST_1S_PROBE_COUNT=0 时整段跳过：D4 之后 1s 内一帧都不发。
+    // 这一轮要回答的是"A0 只闪一下，是不是这几帧打断的"，所以发射必须先清零，
+    // 否则结果永远无法归因。跳过时刻意打一行日志 —— 日志里整段消失比留下痕迹更危险。
+    if (d4_rc == 1 && EPD_D4_POST_1S_PROBE_COUNT > 0) {
+        printf("\n[Stage 5.1] 锁定闪屏瞬间：连探 %d 次（起点＝D4 刚回 9000）...\n",
+               EPD_D4_POST_1S_PROBE_COUNT);
         int f_alive = 0, f_mute = 0, f_first_mute_ms = -1;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < EPD_D4_POST_1S_PROBE_COUNT; i++) {
             uint8_t st = 0xFF;
             uint16_t agc = pn5180_get_agc();
             int off_ms = (i + 1) * 200;
@@ -816,6 +821,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
         } else {
             printf("[Stage 5.1]   判定：1 秒内全程可应答 —— 刷新期间前端没关，问题不在会话。\n");
         }
+    } else if (d4_rc == 1) {
+        printf("\n[Stage 5.1] 诊断模式：D4 后 1s 内不发射任何帧，已跳过 DE 探活"
+               "（EPD_D4_POST_1S_PROBE_COUNT=0）。\n");
     }
 
     // Stage 5.5: D4 之后的纯载波静默期
@@ -856,9 +864,15 @@ static void nfc_refresh_worker_task(void *pvParameters)
     if (d4_rc == 1) {
         // 路径一：D4 已回 9000。此时会话是活的（DE 能应答即为证），
         // 而关场重开会销毁会话、让屏跟着掉电，把正在进行的电泳硬生生打断。
-        printf("\n[Stage 6/6] D4 已回 9000 → 静默保场为主 + 稀疏探活"
-               "（每 %ds 静默后探 1 次 DE，最长 %ds，不关场、不重建会话）...\n",
-               EPD_D4_OK_POLL_MS / 1000, EPD_D4_OK_POLL_SECONDS);
+        if (EPD_D4_HOLD_PROBE_ENABLE) {
+            printf("\n[Stage 6/6] D4 已回 9000 → 静默保场为主 + 稀疏探活"
+                   "（每 %ds 静默后探 1 次 DE，最长 %ds，不关场、不重建会话）...\n",
+                   EPD_D4_OK_POLL_MS / 1000, EPD_D4_OK_POLL_SECONDS);
+        } else {
+            printf("\n[Stage 6/6] D4 已回 9000 → 诊断模式：纯载波静默保场 %ds，"
+                   "全程不发射任何帧（保场期探活已关，只读 AGC）...\n",
+                   EPD_D4_OK_POLL_SECONDS);
+        }
 
         const uint32_t total_ms = (uint32_t)EPD_D4_OK_POLL_SECONDS * 1000u;
         uint32_t t_start = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
@@ -878,7 +892,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
             // 等于往虚空里喊，且每次都扰动天线负载。参考实现能 500ms 连查是因为它
             // 有额外供电、屏幕不需要关前端；我们没有那个前提，只能"少打扰、多保场"。
             uint32_t quiet_target = elapsed + (uint32_t)EPD_D4_OK_POLL_MS;
-            if (quiet_target > total_ms) quiet_target = total_ms;
+            // 探活关掉时不要在 30s 处留一个空转点：直接静默到保场结束。
+            if (!EPD_D4_HOLD_PROBE_ENABLE || quiet_target > total_ms) quiet_target = total_ms;
             while (elapsed < quiet_target) {
                 if (!refresh_wait_ms(1000)) {
                     refresh_abort_exit_post("静默保场（已提交刷新）");
@@ -899,6 +914,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
             if (elapsed >= total_ms) break;
 
             // --- 探活段：只探一次，目的是恰好抓到屏幕前端恢复的那一瞬间 ---
+            // 诊断模式下一帧都不发，直接进入下一轮静默（elapsed 已到 total_ms 会退出）
+            if (!EPD_D4_HOLD_PROBE_ENABLE) continue;
             probe_cnt++;
             uint8_t st = 0xFF;
             uint16_t agc_now = pn5180_get_agc();
