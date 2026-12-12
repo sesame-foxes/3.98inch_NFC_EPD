@@ -671,8 +671,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
     }
 
     // Stage 4.5: 纯载波回血（D4 之前的收尾余量，参数见 EPD_PRE_D4_CARRIER_MS）。
-    // 2026-12-13 由 1.5s 提到 3s：AGC 显示泵起振后 1 秒就衰竭，怀疑 D4 那 23 次
-    // WTX（约 11.5s，远超声明的 2s 预充）已经把储能烧空，起振前需要先补回来。
+    // 曾经一路加到 8~20 秒想"攒够能量"，问题依旧 —— 现场 AGC 显示泵是
+    // "起振后 1 秒就掉"，不是"没能量起振"，加长回血改变不了这个形态。
     printf("\n[Stage 4.5] 点阵传输完成，纯载波回血 (%dms)...\n", EPD_PRE_D4_CARRIER_MS);
     snprintf(s_status_msg, sizeof(s_status_msg),
              "数据传输完成，为高压升压泵蓄能 (%dms)...", EPD_PRE_D4_CARRIER_MS);
