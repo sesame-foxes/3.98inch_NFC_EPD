@@ -43,6 +43,13 @@ svg.i{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stro
 .live{width:7px;height:7px;border-radius:50%;background:var(--primary);animation:breathe 2.6s ease-out infinite}
 @keyframes breathe{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--primary) 50%,transparent)}70%,100%{box-shadow:0 0 0 8px transparent}}
 .render-time-txt{font-variant-numeric:tabular-nums}
+/* 头部重启按钮：与"渲染耗时"同一行，样式走极简描边，避免和主操作按钮抢注意力 */
+.hd-reboot{width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;flex:none;
+  border-radius:8px;cursor:pointer;color:var(--text-muted);background:transparent;
+  border:1px solid var(--border);transition:color .15s,background .15s,border-color .15s}
+.hd-reboot:hover:not(:disabled){color:var(--text-main);background:var(--sunk);border-color:color-mix(in srgb,var(--text-main) 24%,transparent)}
+.hd-reboot:disabled{opacity:.4;cursor:default}
+.hd-reboot svg{display:block}
 
 /* Layout */
 .app{flex:1;min-height:0;display:flex;flex-direction:column}
@@ -258,7 +265,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
     </div>
   </div>
   <span class="badge">JD79665AA · PN5180 13.56MHz</span>
-  <div class="hd-right"><span class="render-time-txt" id="render_time_txt">就绪</span><span class="live" title="在线"></span></div>
+  <div class="hd-right"><span class="render-time-txt" id="render_time_txt">就绪</span><button type="button" class="hd-reboot" id="btn_reboot" onclick="rebootDevice()" title="重启 ESP32（约 3 秒后自动重连）" aria-label="重启 ESP32"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-3.4-6.8"/><path d="M20.5 3.8V9h-5.2"/></svg></button><span class="live" title="在线"></span></div>
 </header>
 
 <div class="app">
@@ -1973,6 +1980,60 @@ async function abortRefresh() {
     btn.disabled = false;
     btn.textContent = '重试停止';
   }
+}
+
+/* ---------------- 重启 ESP32 ----------------
+ * 放在"渲染耗时"旁边：那行数值是"设备活着且在工作"的直观标志，
+ * 需要重启时人的第一反应就是往那儿看。
+ *
+ * 两点必须交代清楚，否则会被当成"点了没反应 / 点了更糟"：
+ *   1) 刷屏中直接重启会把电荷泵高压硬切在屏上 —— 固件会拒绝并提示先"强行停止"，
+ *      前端这里也先拦一道（确认框），两条路径都给用户，但都说明代价。
+ *   2) 重启后 AP 会消失 3~5 秒再回来，页面此刻必然连不上；所以不报错，
+ *      改为倒计时后自动重载。若换了 STA 网络地址，重载会失败，此时提示手输 IP。
+ */
+async function rebootDevice() {
+  const btn = document.getElementById('btn_reboot');
+  const st  = document.getElementById('prog_status');
+  if (!btn || btn.disabled) return;
+
+  if (g_is_refreshing) {
+    const go = confirm(
+      '正在刷屏中。\n\n直接重启会立刻切断射频，屏幕可能停在半幅/残影状态。\n' +
+      '更推荐先点进度条右侧的「强行停止」（它会等高压泄放干净再结束）。\n\n' +
+      '仍要现在重启吗？');
+    if (!go) return;
+  }
+
+  btn.disabled = true;
+  st.textContent = '正在请求重启设备...';
+
+  try {
+    const res = await fetch('/api/reboot', { method: 'POST' });
+    const d   = await res.json().catch(() => ({}));
+    if (!d.ok) {
+      st.textContent = '[重启被拒绝] ' + (d.msg || '设备未响应');
+      btn.disabled = false;
+      return;
+    }
+  } catch (e) {
+    // 设备已断线也是"重启成功"的正常表现之一（响应可能没发到我们手上）
+    console.warn('[EPD] 重启请求返回异常，按已重启处理:', e);
+  }
+
+  let left = 8;
+  let timer = null;
+  const tick = () => {
+    if (left <= 0) {
+      clearInterval(timer);
+      location.reload();
+      return;
+    }
+    st.textContent = `设备正在重启，${left} 秒后自动刷新页面...`;
+    left--;
+  };
+  tick();
+  timer = setInterval(tick, 1000);
 }
 
 function pollRefreshProgress() {

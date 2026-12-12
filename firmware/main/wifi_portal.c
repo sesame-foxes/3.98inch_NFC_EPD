@@ -1679,6 +1679,52 @@ static esp_err_t refresh_abort_post_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* ------------------- 重启（POST /api/reboot） -------------------
+ *
+ * 为什么不在 handler 里直接 esp_restart()：
+ *   handler 返回前必须让 200 响应真的发出去，否则前端拿到的是连接中断，
+ *   只能看到"重启失败"而不是"已重启"。所以起一个 300ms 后执行的小任务。
+ *
+ * 为什么必须先关场：
+ *   PN5180 一旦被置为发射，场是由它自己的寄存器维持的，esp_restart() 只复位
+ *   ESP32、不复位 PN5180。不断场就重启，重启后天线会继续输出 13.56MHz 载波 ——
+ *   白耗电，而且屏会一直处在"被供电但没人管"的半上电状态。所以关场这一步
+ *   不是可选优化，是重启的必要前置动作。
+ *
+ * 为什么刷屏中直接拒绝：
+ *   中断刷新需要 4 秒载波把 ±15V 泄到 0V（见 refresh_abort_exit_impl），
+ *   重启给不了这 4 秒，会把电荷泵的高压硬切在屏上，残影很久甚至卡在半幅。
+ *   所以刷屏时返回 ok:false，让前端提示"先点强行停止"——那条路径是干净的。
+ */
+static void reboot_task(void *pvParameters)
+{
+    (void)pvParameters;
+    vTaskDelay(pdMS_TO_TICKS(300));     // 留出时间让 HTTP 响应发完
+    printf("\n[REBOOT] 用户请求重启，执行 esp_restart()（屏上图像保持，WiFi 凭据从 NVS 恢复）\n");
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_restart();
+}
+
+static esp_err_t reboot_post_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    if (s_refresh_busy) {
+        httpd_resp_sendstr(req,
+            "{\"ok\":false,\"msg\":\"正在刷屏中，请先点进度条右侧的「强行停止」再重启\"}");
+        return ESP_OK;
+    }
+
+    pn5180_rf_field_off();
+    printf("\n[REBOOT] HTTP 收到重启请求，已先关断射频场，300ms 后重启。\n");
+    xTaskCreate(reboot_task, "device_reboot", 3072, NULL, 5, NULL);
+
+    httpd_resp_sendstr(req, "{\"ok\":true,\"msg\":\"设备正在重启，约 3 秒后恢复\"}");
+    return ESP_OK;
+}
+
 // POST /upload_photo -> 流式接收数据直接写入 RAM 内存缓冲区 (0 Flash 擦写、0 磨损、毫秒级响应)
 static esp_err_t upload_post_handler(httpd_req_t *req)
 {
@@ -1886,7 +1932,7 @@ esp_err_t wifi_portal_start(void)
 
     // 4. 启动 HTTP 嵌入式 Web 工作台服务
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
-    http_cfg.max_uri_handlers = 14;      // 现有 5 个（含 /api/refresh/abort）+ Wi-Fi 配网 4 个，留余量
+    http_cfg.max_uri_handlers = 16;      // 现有 6 个（含 /api/reboot）+ Wi-Fi 配网 4 个，留余量
     http_cfg.stack_size = 8192;
     http_cfg.lru_purge_enable = true;
 
@@ -1931,6 +1977,15 @@ esp_err_t wifi_portal_start(void)
             .user_ctx = NULL
         };
         httpd_register_uri_handler(s_http_server, &refresh_abort_uri);
+
+        // 头部"重启"按钮
+        httpd_uri_t reboot_uri = {
+            .uri = "/api/reboot",
+            .method = HTTP_POST,
+            .handler = reboot_post_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_http_server, &reboot_uri);
 
         // 设置页：Wi-Fi 配网三件套 + 忘记网络
         httpd_uri_t wifi_scan_uri = {
