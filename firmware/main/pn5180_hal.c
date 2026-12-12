@@ -22,9 +22,21 @@ static volatile bool s_rf_on = false;   // 射频场是否在发射（供 /api/s
 static SemaphoreHandle_t s_spi_mutex = NULL;
 #define PN5180_SPI_LOCK_TIMEOUT_MS 3000
 
+// SPI 总线只建一次（pn5180_hal_recover 会重新调用 pn5180_hal_init）
+static bool s_bus_inited = false;
+
 // PN5180 单次 SPI 帧上限：SEND_DATA(1) + valid_bits(1) + 最多 258 字节载荷 = 260，
 // 与芯片 FIFO 深度一致。任何超过此值的长度都会在 SPI 层被截断或越界。
 #define PN5180_MAX_SPI_FRAME 260
+
+// NSS 拉低到第一个 SCLK 之间的建立时间。
+// 原值 2000µs 是"保守到过头"：ESP32-C3 单核，WiFi 任务优先级 23 高于刷屏任务的 22，
+// 这段忙等里只要被抢一次，NSS 就一直停低电平，PN5180 会把线上噪声当成后续命令字节，
+// 直接产出 RX frame discarded（protocol_err=1）；连续几次后它的 SPI 状态机错乱，
+// 后续读写全部失败（现场表现：寻卡 stage=1、AGC 恒 0）。
+// PN5180 对 NSS 建立时间的要求只有几十 µs 量级，取 200µs 已足够宽松，
+// 同时把"被抢占窗口"缩短到原来的 1/10。
+#define PN5180_NSS_SETUP_US 200
 
 static bool wait_busy_level(int level, uint32_t timeout_ms) {
     int64_t start = esp_timer_get_time();
@@ -46,7 +58,7 @@ static bool pn5180_command_locked(const uint8_t *tx, size_t tx_len, uint8_t *rx,
     if (!wait_busy_level(0, PN5180_BUSY_TIMEOUT_MS)) return false;
 
     gpio_set_level(PIN_PN5180_NSS, 0);
-    esp_rom_delay_us(2000);
+    esp_rom_delay_us(PN5180_NSS_SETUP_US);
 
     // 只有真正有数据要发时才构造 MOSI 事务：length==0 且 tx_buffer!=NULL 是非法组合。
     if (tx_len > 0) {
@@ -76,7 +88,7 @@ static bool pn5180_command_locked(const uint8_t *tx, size_t tx_len, uint8_t *rx,
 
     if (rx_len > 0 && rx != NULL) {
         gpio_set_level(PIN_PN5180_NSS, 0);
-        esp_rom_delay_us(2000);
+        esp_rom_delay_us(PN5180_NSS_SETUP_US);
 
         // 固定缓冲替代 VLA：rx_len 最大 260，VLA 在 4KB 级任务栈上容易踩栈边界
         static uint8_t dummy_tx[PN5180_MAX_SPI_FRAME];
@@ -326,7 +338,6 @@ bool pn5180_hal_init(void) {
         .quadhd_io_num = -1,
         .max_transfer_sz = 1024,
     };
-    spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO);
 
     spi_device_interface_config_t devcfg = {
         .clock_speed_hz = 7000000,
@@ -334,7 +345,15 @@ bool pn5180_hal_init(void) {
         .spics_io_num = -1,
         .queue_size = 7,
     };
-    spi_bus_add_device(SPI2_HOST, &devcfg, &s_spi_dev);
+
+    // 幂等保护：pn5180_hal_recover() 之后会重新走一遍本函数。SPI 总线既不能
+    // 重复 initialize（会返回 INVALID_STATE），也不能重复 add_device
+    // （旧 handle 泄漏且可能失效），所以只建一次，之后只做芯片侧复位+配置。
+    if (!s_bus_inited) {
+        spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO);
+        spi_bus_add_device(SPI2_HOST, &devcfg, &s_spi_dev);
+        s_bus_inited = true;
+    }
 
     // Hardware Reset
     gpio_set_level(PIN_PN5180_RST, 0);
@@ -374,6 +393,51 @@ bool pn5180_hal_init(void) {
     s_hal_ready = pn5180_rf_field_on();
     printf("[DIAG] 最终 rf_field_on()=%d\n", s_hal_ready);
     return s_hal_ready;
+}
+
+// SPI 层故障恢复：只复位芯片，不重建 SPI 总线。
+//
+// 现场形态（2026-12-13 日志）：D3 传输中途连续失步，重建时寻卡 45 次全部
+// stage=1（load_rf_config / 写寄存器失败），AGC 恒 0，之后 local tx fail 不断。
+// 坏掉的不是总线，是 PN5180 内部的命令解析状态机 —— 用 SPI 重试永远救不回来，
+// 只有拉 RST 让它回到上电状态。
+//
+// 判据：复位后能读回 IRQ_STATUS 且 IDLE 位置位 = 命令通道真的通了，
+// 再重新加载 RF 配置、重开场，之后才可以重新寻卡。
+bool pn5180_hal_recover(void)
+{
+    printf("[PN5180 HAL] SPI 层故障 -> 硬件复位 + 重新加载 RF 配置...\n");
+
+    gpio_set_level(PIN_PN5180_NSS, 1);
+    gpio_set_level(PIN_PN5180_RST, 0);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(PIN_PN5180_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    uint32_t irq = 0;
+    bool irq_ok = false;
+    int64_t t0 = esp_timer_get_time();
+    while ((esp_timer_get_time() - t0) < 500000) {
+        if (pn5180_read_register(REG_IRQ_STATUS, &irq) && (irq & IRQ_IDLE)) {
+            irq_ok = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!irq_ok) {
+        printf("[PN5180 HAL] 复位后 IRQ_STATUS 仍读不回（irq=0x%08lX）-> 恢复失败\n",
+               (unsigned long)irq);
+        s_rf_on = false;
+        return false;
+    }
+
+    pn5180_write_register(REG_IRQ_CLEAR, 0xFFFFFFFFUL);
+    pn5180_load_rf_config(0x00, 0x80);
+    s_rf_on = false;                 // 复位后场必然关闭，先清标志再重开
+    bool rf = pn5180_rf_field_on();
+    printf("[PN5180 HAL] 恢复完成：irq=0x%08lX，rf=%d，AGC=%u\n",
+           (unsigned long)irq, rf, pn5180_get_agc());
+    return true;
 }
 
 bool pn5180_hal_is_ready(void) {

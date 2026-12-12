@@ -58,6 +58,10 @@ extern "C" {
 // Core HAL API
 bool pn5180_hal_init(void);
 bool pn5180_hal_is_ready(void);
+// SPI 层故障恢复：拉 RST 硬复位芯片 + 重新加载 RF 配置 + 重开场。
+// 用于"寄存器写不进、读回 0、寻卡恒 stage=1"这类命令通道坏掉的情况；
+// 不动 SPI 总线本身（总线没坏，坏的是芯片内部状态机）。
+bool pn5180_hal_recover(void);
 // 注意：tx_len/rx_len 必须是 size_t，不能用 uint8_t。
 // PN5180 的 SEND_DATA 帧是 2 字节头 + 最多 258 字节载荷，长度会达到 256；
 // 若参数声明成 uint8_t，256 会被截断为 0，导致 t1.length==0 但 tx_buffer 非 NULL，
