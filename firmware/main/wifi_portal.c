@@ -1489,17 +1489,23 @@ static esp_err_t index_get_handler(httpd_req_t *req)
 // GET /api/status -> 轮询当前墨水屏刷新进度与状态
 static esp_err_t status_get_handler(httpd_req_t *req)
 {
-    // 缓冲 320：s_status_msg 本身可到 127 字节，再加大括号里的五个字段，
-    // 256 已经贴着极限，加 aborted 后必须放宽，否则 snprintf 会静默截断 JSON。
-    char json_buf[320];
+    // 缓冲 384：s_status_msg 可到 127 字节，再加 busy/percent/done/error/aborted/agc/rf
+    // 七个字段，320 已贴近上限，加 AGC 后必须再放宽，否则 snprintf 会静默截断 JSON。
+    char json_buf[384];
+    // AGC 只在射场开着时才有意义：场关闭时寄存器里是上一轮的残留值，
+    // 直接给前端看会让人以为"场还在"，所以这里明确区分 rf=0。
+    bool rf_on = pn5180_is_rf_on();
+    unsigned agc = rf_on ? pn5180_get_agc() : 0;
     snprintf(json_buf, sizeof(json_buf),
-             "{\"busy\":%s,\"percent\":%d,\"status\":\"%s\",\"done\":%s,\"error\":%s,\"aborted\":%s}",
+             "{\"busy\":%s,\"percent\":%d,\"status\":\"%s\",\"done\":%s,\"error\":%s,"
+             "\"aborted\":%s,\"agc\":%u,\"rf\":%d}",
              s_refresh_busy ? "true" : "false",
              s_progress_percent,
              s_status_msg,
              s_refresh_done ? "true" : "false",
              s_refresh_error ? "true" : "false",
-             s_refresh_aborted ? "true" : "false");
+             s_refresh_aborted ? "true" : "false",
+             agc, rf_on ? 1 : 0);
 
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");

@@ -39,7 +39,10 @@ svg.i{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stro
 .brand h1{font-size:15px;font-weight:600;letter-spacing:.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .brand p{font-size:11.5px;color:var(--text-muted);margin-top:2px;white-space:nowrap}
 .badge{font:600 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.3px;padding:5px 11px;border-radius:99px;background:var(--glass);border:1px solid var(--border);color:var(--text-muted);white-space:nowrap}
-.hd-right{margin-left:auto;display:flex;align-items:center;gap:9px;font-size:12px;color:var(--text-muted);white-space:nowrap}
+.hd-right{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:2px;font-size:12px;color:var(--text-muted);white-space:nowrap}
+.hd-row{display:flex;align-items:center;gap:9px}
+.agc-txt{font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted-foreground);opacity:.75}
+.agc-txt.on{color:var(--primary);opacity:1}
 .live{width:7px;height:7px;border-radius:50%;background:var(--primary);animation:breathe 2.6s ease-out infinite}
 @keyframes breathe{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--primary) 50%,transparent)}70%,100%{box-shadow:0 0 0 8px transparent}}
 .render-time-txt{font-variant-numeric:tabular-nums}
@@ -265,7 +268,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
     </div>
   </div>
   <span class="badge">JD79665AA · PN5180 13.56MHz</span>
-  <div class="hd-right"><span class="render-time-txt" id="render_time_txt">就绪</span><button type="button" class="hd-reboot" id="btn_reboot" onclick="rebootDevice()" title="重启 ESP32（约 3 秒后自动重连）" aria-label="重启 ESP32"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-3.4-6.8"/><path d="M20.5 3.8V9h-5.2"/></svg></button><span class="live" title="在线"></span></div>
+  <div class="hd-right"><span class="hd-row"><span class="render-time-txt" id="render_time_txt">就绪</span><button type="button" class="hd-reboot" id="btn_reboot" onclick="rebootDevice()" title="重启 ESP32（约 3 秒后自动重连）" aria-label="重启 ESP32"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 12a8.5 8.5 0 1 1-3.4-6.8"/><path d="M20.5 3.8V9h-5.2"/></svg></button><span class="live" title="在线"></span></span><span class="agc-txt" id="agc_txt" title="AGC 是 PN5180 接收链的自动增益值（0~1023）：读数越大表示天线上的信号越弱，屏靠近或抽电时天线负载变重、该值升高。刷屏期间它的波动幅度能反映屏幕是否真的在抽取电能。射频关闭时无意义，显示 --。">AGC --</span></div>
 </header>
 
 <div class="app">
@@ -2048,6 +2051,7 @@ function pollRefreshProgress() {
       const res = await fetch('/api/status');
       if (res.ok) {
         const data = await res.json();
+        updateAgcLine(data);
         progFill.style.width = data.percent + '%';
         progPercent.textContent = data.percent + '%';
         progStatus.textContent = data.status;
@@ -2328,6 +2332,56 @@ async function wifiCopyIp(){
     tip.textContent = '复制失败，请手动记下：' + url;
   }
 }
+
+/* ---------------- 头部 AGC 实时显示 ----------------
+ * AGC 不是"场强"，而是 PN5180 接收链的自动增益值（REG_RF_STATUS 低 10 位）。
+ * 发射期间天线是固定功率输出，屏靠近会吸收能量、改变天线阻抗，接收到的
+ * 载波幅度随之变弱，AGC 自动升档补偿 —— 所以读数变大代表"负载更重"。
+ * 刷屏期间它的波动幅度是判断"屏到底有没有在抽电"的唯一机端观测手段。
+ *
+ * 显示口径：
+ *   rf=0（射频关闭）-> 显示 "--"，寄存器里是残留值，没有意义
+ *   rf=1 且 busy    -> 正常显示，刷屏时随 500ms 进度轮询一起刷新
+ *   rf=1 且空闲     -> 待命态，2.5s 轮询一次
+ * 2.5s 是折中：更密对 34s 保场的观察毫无帮助，还会白占 AP 带宽。
+ */
+let g_agc_timer = null;
+
+function updateAgcLine(d){
+  const el = document.getElementById('agc_txt');
+  if(!el || !d) return;
+  if(d.rf){
+    el.textContent = 'AGC ' + (d.agc|0) + (d.busy ? ' · 刷屏中' : ' · 待命');
+    el.classList.add('on');
+  }else{
+    el.textContent = 'AGC -- · 射频关闭';
+    el.classList.remove('on');
+  }
+}
+
+async function refreshAgc(){
+  // 刷屏期间 pollRefreshProgress 已经在轮询同一个端点，不必再插一路
+  if(document.hidden || g_is_refreshing) return;
+  const el = document.getElementById('agc_txt');
+  try{
+    const r = await fetch('/api/status', {cache:'no-store'});
+    if(!r.ok) throw new Error('http ' + r.status);
+    updateAgcLine(await r.json());
+  }catch(e){
+    // 刷屏时 STA 侧信道切换、重启时 AP 消失，都会让这一拍失败，属正常
+    if(el){ el.textContent = 'AGC -- · 离线'; el.classList.remove('on'); }
+  }
+}
+
+function startAgcPolling(){
+  if(g_agc_timer) return;
+  refreshAgc();
+  g_agc_timer = setInterval(refreshAgc, 2500);
+  document.addEventListener('visibilitychange', () => { if(!document.hidden) refreshAgc(); });
+}
+
+startAgcPolling();
+
 </script>
 </body>
 </html>

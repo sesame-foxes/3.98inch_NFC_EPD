@@ -8,6 +8,7 @@
 
 static spi_device_handle_t s_spi_dev = NULL;
 static bool s_hal_ready = false;
+static volatile bool s_rf_on = false;   // 射频场是否在发射（供 /api/status 判断 AGC 是否有效）
 
 // PN5180 单次 SPI 帧上限：SEND_DATA(1) + valid_bits(1) + 最多 258 字节载荷 = 260，
 // 与芯片 FIFO 深度一致。任何超过此值的长度都会在 SPI 层被截断或越界。
@@ -149,12 +150,21 @@ bool pn5180_rf_field_on(void) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     pn5180_write_register(REG_IRQ_CLEAR, IRQ_TX_RFON);
+    s_rf_on = true;
     return true;
 }
 
 bool pn5180_rf_field_off(void) {
     const uint8_t cmd[] = { CMD_RF_OFF, 0x00 };
-    return pn5180_command(cmd, sizeof(cmd), NULL, 0);
+    bool ok = pn5180_command(cmd, sizeof(cmd), NULL, 0);
+    // 命令失败说明场可能还开着，此时保持 true —— 宁可显示"仍在发射"，
+    // 也不要在场实际仍输出时谎报已关闭。
+    if (ok) s_rf_on = false;
+    return ok;
+}
+
+bool pn5180_is_rf_on(void) {
+    return s_rf_on;
 }
 
 uint16_t pn5180_get_agc(void) {

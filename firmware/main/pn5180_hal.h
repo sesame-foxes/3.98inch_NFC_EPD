@@ -73,6 +73,9 @@ bool pn5180_load_rf_config(uint8_t tx_conf, uint8_t rx_conf);
 bool pn5180_rf_field_on(void);
 bool pn5180_rf_field_off(void);
 uint16_t pn5180_get_agc(void);
+// 射频场当前是否在发射。AGC 只有在场开着时才有意义：场关闭时读回的是
+// 上一轮残留，拿去显示会误导（看起来"场强还在"，其实早就关了）。
+bool pn5180_is_rf_on(void);
 
 // Data Send & Read
 bool pn5180_send_data(const uint8_t *data, size_t len, uint8_t valid_bits);
