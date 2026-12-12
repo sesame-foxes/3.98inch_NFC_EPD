@@ -98,24 +98,13 @@ bool epd_authenticate(void) {
                sw, isodep_sw_string(sw));
     }
 
-    // 【2026-12-11 06:5x 关键修正：PIN 必须验证【两次】】
-    //
-    // 这是本轮最有价值的发现，来自两个互相独立、都实测能刷出画面的实现：
-    //   gitee kur0neko/huawei-epd-pn532  epd_writer.py:
-    //       verify = bytes.fromhex('0020000105') + pin
-    //       for i in range(2): require_success(exchange(verify, f'本地验证{i+1}'))
-    //   github D4U-DoforYou/NFC-card-reader  display/huawei.py:
-    //       for attempt in range(2): require_success(await session.exchange(uid, verify), "PIN")
-    //       （web/src/core/epd/huawei.ts 同样是 for attempt < 2）
-    // 两份实现、两套不同硬件（PN532 / CLRC663），都无条件连发两次 VERIFY，而且都能刷成功。
-    // 我们一直只发一次，还是"只在 D8 非 9000 时才发"。
-    //
-    // 这与现场现象严丝合缝：一次 VERIFY 只解锁到"能写帧缓存"这一级（所以 D3 56 包全 ACK、
-    // D4 也回 9000 受理），但刷新引擎那一级没解锁 —— 于是 D4 被受理、屏幕【闪一下就停】，
-    // 之后再不响应任何命令。也就是说：9000 只代表"命令语法被接受"，不代表"允许执行刷新"。
-    //
-    // 因此改为与两份参考实现一致：无条件连发两次 VERIFY。
-    // 第一次失败、D8 本来就 9000 时不算致命（老会话可能已授权）；第二次失败才判失败。
+    // 【PIN 必须连发两次 VERIFY，这是刷屏成功的关键】
+    // 两份独立、都实测能刷出画面的实现（kur0neko/huawei-epd-pn532 与 D4U）都是
+    // 无条件连发两次 VERIFY，换不同的射频芯片（PN532 / CLRC663）都一样。
+    // 只发一次时的表现：一次 VERIFY 只解锁到"能写帧缓存"这一级（D3 全 ACK、D4 也回
+    // 9000），但刷新引擎那一级没解锁 —— 于是 D4 被受理、屏【闪一下就停】。
+    // 结论：9000 只代表"命令语法被接受"，不代表"允许执行刷新"。
+    // 第一次失败而 D8 本来就 9000 时不算致命（老会话可能已授权），第二次失败才判失败。
     bool pin_ok = false;
     for (int i = 0; i < 2; i++) {
         len = isodep_transceive(CMD_PIN, sizeof(CMD_PIN), resp, sizeof(resp), 2000);
@@ -193,21 +182,16 @@ bool epd_transfer_packets(const epd_packet_t *packets, int count) {
     return true;
 }
 
-// 【2026-12-11 04:2x 再次修正：上一版"收到 WTX 就去发 DE"是错的】
-// monitor_test7.txt：WTX 应答改成 0xFA 后屏幕当场受理（无 CRC 错帧、无 16s 静默），
-// 我们随即转去轮询 DE —— DE 从第 1 次就零应答（rx_len=0, irq=0x4006 RX 未置），
-// AGC 全程 194~197（卡在场上），静默 31s 判死，而【屏幕画面完全没变】。
-// 协议上的错：D4 是一条 I-block，PICC 回 S(WTX) 只表示"收到、正在执行、请延长窗口"，
-// 该 I-block 的事务还没结束；此时 PCD 再发 DE（又一条 I-block）就是违规，
-// 屏幕判协议错后中止 D4 → 既不刷新，也不答 DE。
-// 正确做法：WTX 应答之后继续在同一处接收，抓 D4 的最终响应（PCB+SW）。
-// 这就是下面传 timeout 给 isodep_transceive_ex 的意义：D4 只发一次，
-// WTX 之后的收发由传输层完成；拿到 9000 才算真的启动，拿不到就如实报失败。
+// D4 只发一次，且必须等它自己的最终响应：PICC 回 S(WTX) 只表示"收下了、正在执行、
+// 请延长窗口"，该 I-block 的事务还没结束。此时若再发 DE（又一条 I-block）就是违规，
+// 屏幕判协议错后中止 D4 —— 既不刷新也不答 DE（实测 DE 从第 1 次就零应答、画面没变）。
+// 所以 WTX 之后由传输层在同一处继续抓 PCB+SW；拿到 9000 才算真的启动。
 //
 // 返回值（语义必须区分，否则上层无法判断"该等还是该报错"）：
 //   1 = 屏幕回了 9000，刷新已确认启动
-//   2 = 屏幕回了 6986/68C6：命令已被受理、屏幕忙，结果待 DE 确认
-//   0 = 真失败（无应答 / 明确拒绝）
+//   2 = 屏幕回了 6986/68C6：已受理、屏幕忙，结果待 DE 确认
+//   3 = 未收到可解析应答（结果未知，禁判死，必须由 DE 反推）
+//   0 = 真失败（屏幕明确拒绝 6985/6982）
 int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
     // D4 Format: F0 D4 <0x80 | (power_ms/100)> <official_check ? 0x00 : 0x80> 00
     uint8_t d4_cmd[5] = {
@@ -221,24 +205,8 @@ int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
            power_ms, official_check ? "Official Check (0x00)" : "Fast Mode (0x80)");
 
     uint8_t resp[32];
-    // 【2026-12-11 04:2x 关键重构】D4 必须"等它自己的最终响应"，不能收到 S(WTX) 就跑去发 DE。
-    //
-    // monitor_test7.txt 的证据链：WTX 应答改成 0xFA 后，屏幕当场受理（无 CRC 错帧、无 16s 静默），
-    // 我们随即按"受理即放手"转去轮询 DE —— 结果 DE 从第 1 次就是零应答
-    // （rx_len=0 / irq=0x4006 RX 未置），AGC 全程稳定 194~197（卡在场上、供电正常），
-    // 最终静默 31s 判死，而屏幕画面完全没变。
-    //
-    // 原因是协议层面的：D4 是一条 I-block，PICC 回 S(WTX) 只表示"命令收下了、正在执行、
-    // 请把等待窗口延长"，此时该 I-block 的事务【尚未结束】。PCD 必须在延长后的窗口内
-    // 继续等这条 I-block 的最终响应（9000 或错误状态字），期间不能再发新的 I-block。
-    // 我们却在 WTX 之后就发 DE（也是一条 I-block）→ 屏幕判协议错 → 中止 D4 → 不刷新。
-    // 这同时解释了"DE 零应答"：它不是不理 DE，而是链路已经在 D4 那里被判错中止了。
-    //
-    // 参考实现（epd_writer.py）正是对 D4 做单次 exchange、预算 60s（powerMs+5000 起步），
-    // 只在 D4 真正返回之后才进入 READ_STATUS(F0 DE) 轮询。
-    //
-    // 所以这里：D4 只发一次，WTX 之后由传输层继续抓屏幕的最终响应（见 isodep_transceive_ex
-    // 的 WTX 分支），拿到 PCB+SW 就交回来；拿不到才报 0。return_on_wtx 参数已无意义。
+    // return_on_wtx=false：WTX 之后继续等最终响应（原因见函数上方注释）。
+    // 预算 power + 8s ≈ 10s，与参考实现对 D4 做单次 exchange 的口径一致。
     uint32_t timeout = (uint32_t)power_ms + EPD_D4_TIMEOUT_EXTRA_MS;
     int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, false);
 
@@ -249,28 +217,16 @@ int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
     }
 
     if (len < 2) {
-        // 【2026-12-11 05:0x】WTX 之后静默不再等于"失败"。
-        // monitor_test9.txt：S(WTX) 应答后给足 10000ms 满窗口、载波全程保持，
-        // 屏幕一帧都没再发（AGC 195~199 几乎不动 = 没有大电流动作 = 没在预充）。
-        // WTX 至少证明 D4 在链路层被接收，所以这里如实报"受理但没拿到最终状态字"，
-        // 由上层用 DE 探活判定；是否真的起刷，交给 DE 的 BUSY 证据，不能凭静默定罪。
+        // WTX 拿到了但窗口内没等到最终状态字：链路层确实收到了 D4，它是"受理但未知"，
+        // 不能凭静默定罪，交给 DE 判。
         if (isodep_last_saw_wtx()) {
             printf("[EPD Driver] D4 got S(WTX) but no final SW in window (AGC=%u) -> report ACCEPTED, verify via DE.\n",
                    pn5180_get_agc());
             return 2;
         }
-        // 【2026-12-11 05:2x 关键语义修正：0 -> 3】
-        // 以前这里 return 0（=失败），上层立刻判"触发刷新指令响应失败"并结束整个任务。
-        // 但 monitor_test11.txt 证明这个"无应答"并不是屏幕没收到：
-        //   RX frame discarded: protocol_err=1 integrity_err=0 len=0 rx_status=0x00052000
-        // PN5180 的 RX 位置置上了（说明屏幕确实回了波形），只是解调被判协议错、
-        // 一个字节都没收进来就被丢弃。也就是说【我们不知道 D4 成没成】，
-        // 而不是【D4 失败了】。把"不知道"当成"失败"直接退出，等于把唯一可能成功的
-        // 一轮亲手掐死 —— 而且这已经是第十几次了。
-        // 参考实现（epd_writer.py）之所以能在 D4 上 require_success，是因为它用 PN532
-        // 前端，同样的物理场景下能正常解调；换成 PN5180 就收不到。这不是协议问题。
-        // 新语义：3 = 未收到可解析应答（结果未知），必须由上层用 DE 反推，
-        // 绝不能直接判死。真正的"拒绝"（6985/6982）仍然是 0。
+        // 连 WTX 都没有：典型是 RX frame discarded (protocol_err=1, len=0, rx_status=0x00052000)
+        // —— RX 位置了说明屏回了波形，只是 PN5180 解调失败、一个字节都没收进来。
+        // 这是【不知道】而不是【失败】：判 0 会把唯一可能成功的一轮亲手掐死。
         printf("[EPD Driver] D4 no parsable answer (rc=%d, saw_wtx=0, AGC=%u) -> UNKNOWN, "
                "must verify via DE. No resend (protocol violation).\n",
                len, pn5180_get_agc());
@@ -310,9 +266,8 @@ bool epd_query_de(uint8_t *status) {
     return epd_query_de_to(status, 1500);
 }
 
-// 本次流程中是否曾观察到 BUSY。上层（Stage 6.5）据此判断"忙→空闲"是否真的发生过。
-// 之前 Stage 6.5 自己从 0 重新计数 busy_seen，导致护航里明明确认过忙→空闲，
-// 到了 6.5 又因为"没看到忙"而报未确认 —— 这是"A1 能刷但日志总说未确认"的来源。
+// 本次流程中是否曾观察到 BUSY，供上层判断"忙→空闲"是否真的发生过
+// （上层若自己从零计数，会出现"护航里确认过、汇总时又报未确认"的矛盾）。
 static bool s_refresh_busy_seen = false;
 
 bool epd_refresh_was_busy(void) {
@@ -320,11 +275,8 @@ bool epd_refresh_was_busy(void) {
 }
 
 bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
-    // 对齐权威实现（eink-qpoll-flash PanelProtocol.write）：
-    //   D4 成功后【立即开始持续发 CMD_DE】，间隔 EPD_ESCORT_POLL_MS，
-    //   最长等 hold_seconds（90s），判据 = 曾见 BUSY 且随后连续 N 次 IDLE。
-    // 不再有"纯载波静默踢护"阶段：屏幕刷新期间 DE 必须应答，静默等待既无法确认结果，
-    // 也可能让屏幕等不到主机指令而影响刷新推进。
+    // 遗留护航路径（主流程已不用）：D4 成功后持续发 DE，判据 = 曾见 BUSY 且随后连续
+    // N 次 IDLE。注意它对无源屏是有害的 —— 刷新期间 DE 属主机发射，会打断高压泵时序。
     printf("[EPD Driver] Refresh Monitor: DE polling every %dms, up to %ds (busy -> %dx idle)\n",
            EPD_ESCORT_POLL_MS, hold_seconds, EPD_ESCORT_IDLE_CONFIRM);
 
@@ -354,11 +306,8 @@ bool epd_hold_and_keepalive_cb(int hold_seconds, epd_escort_cb_t cb) {
         }
 
         uint8_t st = 0xFF;
-        // 【2026-12-11 04:2x 修时间账】旧代码 elapsed 固定 +300ms，但一次查询在无应答时
-        // 会阻塞满 EPD_DE_POLL_TO_MS(1000ms)，于是日志出现
-        //   t=6900ms/90s  同时  silent 31200ms
-        // —— 标称 6.9 秒、真实 31 秒，"90 秒上限"实际会跑成约 6.5 分钟。
-        // 现在按时钟累加：查询前记起点，走一圈后 elapsed 增加真实耗时。
+        // 按时钟累加 elapsed，不能固定 +间隔：一次无应答查询会阻塞满 EPD_DE_POLL_TO_MS，
+        // 旧代码因此出现过"标称 6.9s、真实 31s"的时间账错误。
         uint32_t t0 = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
         bool answered = epd_query_de_to(&st, EPD_DE_POLL_TO_MS);
         uint32_t spent = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - t0;

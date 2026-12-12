@@ -515,11 +515,10 @@ const ATKINSON_OFFSETS = [
 
 // 核心画布与参数状态
 let g_screen_rot = 1; // 0: 横屏0°, 1: 竖屏90° (默认), 2: 倒置横屏180°, 3: 反向竖屏270°
-let g_panel_type = 'A0'; // 屏幕型号:
+let g_panel_type = 'A0'; // 屏幕型号（映射全在浏览器端，切档即刻生效，不用重烧）:
                          //   'A1'  直通 —— A1 屏用，实测一直正常，分支不要动
-                         //   'A0'  A0 屏候选1：后半倒序 + 前半正序（当前主推）
-                         //   'A0x' A0 屏候选2：前半正序 + 后半倒序（备选）
-                         // 映射全部在浏览器端完成，切档即刻生效，不需要重烧固件。
+                         //   'A0'  列交错双驱 —— A0 屏，标定图实测确定（见 mapPanelType）
+                         //   'A0x' 留档：参考实现的交错公式，实测左右两半对调，不要选
 let g_W = 552;
 let g_H = 768;
 
@@ -1189,11 +1188,10 @@ function mapCanvasToPhysicalCodes(canvasCodes, srot, W, H) {
         cx = X;
         cy = Y;
       }
-      // 【2026-12-11 07:5x 这里保持原样，不要加任何镜像】
-      // srot=1 的 cx=551-X 已经把画布列反转一次，packCodes 又把 final 的列反转一次，
-      // 两次抵消 -> 块 n 里装的正是画布第 n 列，物理列与画布列一一对应。
-      // A1 直通因此就是正位（tools/verify_mapping.py 复核 100%）。
-      // 之前在这里加过 (W-1-cx) 的"修正"，那是错的位置，只会把已经正确的画面翻坏。
+      // 【A1 直通：这里不要加任何镜像】
+      // srot=1 的 cx=551-X 已反转一次，packCodes 又反转一次，两次抵消，块 n 装的正是
+      // 画布第 n 列。A1 账号实测一直正常（verify_mapping.py 复核 100%）。
+      // 曾在这里加过 (W-1-cx) 的"修正"，那是错的位置，只把已经正确的画面翻坏。
       finalCodes[Y * 552 + X] = canvasCodes[cy * W + cx];
     }
   }
@@ -1270,22 +1268,18 @@ function mapPanelType(packedBytes, panelType) {
     packedBytes.subarray(srcIdx * stride, (srcIdx + 1) * stride), dstIdx * stride);
 
   if (panelType === 'A0x') {
-    // 留档：参考实现的交错公式（out[2r]=in[r] 前半；out[1103-2r]=in[r] 后半）
-    // 实测 = "左右两半对调"，因为它把前半/后半装反了方向。
+    // 留档：参考实现的交错公式（out[2r]=in[r] 前半；out[1103-2r]=in[r] 后半）。
+    // 实测结果是"左右两半对调"，因为它把前半/后半的方向装反了。别选这一档。
     for (let r = 0; r < blocks; r++) {
       const target = r < half ? (2 * r) : (2 * blocks - 1 - 2 * r);
       copy(r, target);
     }
   } else {
-    // A0（标定图实测确定）：奇数位倒着装前半，偶数位正着装后半
-    //   out[551-2v] = in[v]      v = 0..275
-    //   out[2u]     = in[276+u]  u = 0..275
-    // 依据：A0 屏把 552 块【隔一块取一块】分成两组 ——
-    //   视觉左区 v <- 输入块 (551-2v)   奇数块，自右向左
-    //   视觉右区 v <- 输入块 2(v-276)  偶数块，自左向右
-    // 该公式与屏幕变换复合后为恒等（tools/verify_mapping.py 左0/右0 错），
-    // 且用同一模型回算历史三次实测（A1 直通镜像、全反转左正常右镜像、
-    // 参考交错两半对调）全部吻合 —— 这是它成立的最强证据。
+    // A0（列标定图实测确定）：隔一块取一块分成两组
+    //   out[551-2v] = in[v]      v = 0..275   视觉左区 <- 奇数块，自右向左
+    //   out[2u]     = in[276+u]  u = 0..275   视觉右区 <- 偶数块，自左向右
+    // 该公式与屏幕变换复合后为恒等（verify_mapping.py 左0/右0 错），并且用同一模型
+    // 能回算历史三次矛盾观察，这是它成立的依据。改这里之前先跑标定图。
     for (let v = 0; v < half; v++) copy(v, blocks - 1 - 2 * v);   // 前半 -> 奇数位（倒序）
     for (let u = 0; u < half; u++) copy(half + u, 2 * u);         // 后半 -> 偶数位（正序）
   }
@@ -2072,11 +2066,10 @@ function pollRefreshProgress() {
           clearInterval(timer);
           g_is_refreshing = false;
           setStopVisible(false);
-          // 【不要硬编码成功文案】固件会用 data.status 如实区分两种结局：
-          //   "DE 忙→空闲已确认"  -> 真的刷完了
-          //   "DE 未确认忙→空闲"  -> 流程跑完但屏幕没报刷新，必须目视确认
+          // 【不要在这里硬编码成功文案】固件用 data.status 如实区分三种结局：
+          //   "DE 忙→空闲已确认" -> 真的刷完了
+          //   "DE 未确认"        -> 流程跑完但屏没报刷新，必须目视确认
           //   "已强制停止"        -> 用户主动中断，既不算成功也不算失败
-          // 之前这里无条件覆盖成"刷新大功告成"，把关键信息抹掉了。
           const finalStatus = data.status || '刷新流程结束';
           if (data.aborted) {
             progFill.style.background = '#7b7e88';       // 中性灰：这是主动停止，不是故障

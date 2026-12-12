@@ -216,23 +216,15 @@ int pn5180_transceive_rf(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t r
 
     uint16_t len = (uint16_t)(rx_status & 0x1FF);
     if (len == 0) {
-        // 现场诊断：IRQ_RX 已置位却读出 0 长度，说明屏幕确实回了波形但被 PN5180 判为
-        // 无效帧（CRC/帧格式/冲突错误位会把整帧丢弃）。这类失败以前被混记为 TIMEOUT，
-        // 是"A0 屏偶发丢应答"最可疑的物理层来源，务必把 rx_status 原始值打出来。
-        //
-        // 【2026-12-11 05:2x 按 datasheet 补上位定义，不再只看魔数】
-        // RX_STATUS_REG(0x13) 的真实位域是：
-        //   bit 8:0   RX_NUM_BYTES_RECEIVED  收到的字节数
-        //   bit 9:12  RX_NUM_FRAMES_RECEIVED
-        //   bit 13:15 RX_NUM_LAST_BITS
-        //   bit 15    RX_DATA_INTEGRITY_ERROR 奇偶/CRC 错（收到数据但内容不可信）
-        //   bit 16    RX_PROTOCOL_ERROR       停止位/EOF 错，或字节数不符
-        //             —— datasheet 明确写：该位置位时【立即停止接收】，
-        //                所以长度一定是 0，这正是我们看到的形态。
-        // 历史样本代进去：0x00052000 / 0x0015e000 / 0x002dc000 / 0x00254000 / 0x004d4000
-        // 【全部】都置了 bit16 协议错，且字节数多为 0。
-        // 结论：这不是"屏幕没回"，而是屏幕回帧时射频环境（负载/供电）突变导致解调失败。
-        // 它发生在屏幕开始抽电的那一刻，属于物理层现实，不应再靠"重发"去救。
+        // IRQ_RX 置位但读出 0 长度 = 屏幕确实回了波形，但 PN5180 把整帧判为无效丢弃。
+        // RX_STATUS_REG(0x13) 位域（datasheet）：
+        //   bit 8:0  RX_NUM_BYTES_RECEIVED ; bit 9:12 FRAMES ; bit 13:15 LAST_BITS
+        //   bit 15   RX_DATA_INTEGRITY_ERROR（奇偶/CRC 错）
+        //   bit 16   RX_PROTOCOL_ERROR（停止位/EOF 错）—— 该位置位时立即停止接收，
+        //            所以长度为 0，正是这里看到的形态。
+        // 历史样本 0x00052000 / 0x0015e000 / 0x002dc000 等全部置了 bit16。
+        // 结论：不是"屏幕没回"，而是它开始抽电那一刻射频环境突变导致解调失败 ——
+        // 物理层现实，靠重发救不回来，必须把原始 rx_status 打出来。
         bool proto_err = (rx_status & (1UL << 16)) != 0;
         bool integ_err = (rx_status & (1UL << 15)) != 0;
         uint32_t nbytes  = rx_status & 0x1FF;

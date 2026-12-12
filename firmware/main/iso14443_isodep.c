@@ -10,16 +10,13 @@
 static uint8_t s_block_number = 0;
 static bool s_saw_wtx = false;   // 最近一次 transceive 是否收到过 S(WTX)
 
-// 单帧 INF 上限。RATS 以 FSDI=8 协商 FSD=256：一个完整帧 = PCB(1) + INF + CRC(2)，
-// 所以 INF 最大为 253 字节。旧实现取 240，让 241~250 字节的 D3 分包被迫拆成
-// "链接帧 + R(ACK) 往返"，凭空多出一整次空中往返和一次块号翻转——A0 屏丢应答后
-// 彻底失步多半就发生在这条路径上。取 253 可让绝大部分 D3 包单帧发完，同时严格不超 FSD。
+// 单帧 INF 上限。RATS 以 FSDI=8 协商 FSD=256，完整帧 = PCB(1) + INF + CRC(2)，
+// 所以 INF 最大 253。取 240 会让 241~250 字节的 D3 分包被迫拆成"链接帧 + R(ACK)"，
+// 凭空多一次空中往返和一次块号翻转 —— 那正是丢应答后彻底失步的高发路径。
 #define MAX_TX_INF 253
 
-// S(WTX) 应答的最大次数。参考实现是 50（它的屏很快回 9000，用不到这么多）。
-// monitor_test13 实测：屏幕在 D4 之后连续申请了 80 次延时仍在继续，
-// 说明这块屏的刷新时长确实可能以分钟计。360 次 × 500ms 窗口 ≈ 180 秒，
-// 足够覆盖一次完整的电泳刷新；若届时仍未给出最终状态字，就是真的卡死了。
+// S(WTX) 应答次数上限。实测屏幕在 D4 之后会连续申请八十次以上延时（刷新以分钟计），
+// 360 次 × 500ms ≈ 180 秒，够覆盖一次完整电泳刷新；超过就是真卡死。
 #define ISODEP_MAX_WTX 360
 
 void isodep_reset_block_number(void) {
@@ -45,13 +42,8 @@ const char* isodep_sw_string(uint16_t sw) {
     }
 }
 
-// 【2026-12-11 04:1x 寻卡诊断】把"探不到卡"拆成可区分的几种：
-//   1 = RF 配置加载失败（SPI/前端问题）
-//   2 = 0x7A/0x52 无 ATQA（空中无应答：卡不答、场太弱、或卡不在场）
-//   3 = 防冲突无应答 / BCC 错
-//   4 = SELECT 无 SAK
-//   0 = 成功
-// 之前这函数全静默返回 false，18 秒 60 次失败也看不出是 SPI 挂了还是卡没答。
+// 寻卡失败阶段码：把"探不到卡"拆成可区分的几种，避免 60 次静默失败分不清
+// 是 SPI 挂了还是卡没答。1=RF 配置失败 2=无 ATQA 3=防冲突无应答/BCC 错 4=SELECT 无 SAK 0=成功
 int s_poll_fail_stage = 0;
 int iso14443a_last_fail_stage(void) { return s_poll_fail_stage; }
 
@@ -117,11 +109,9 @@ bool isodep_rats(uint8_t *ats, int *ats_len) {
     if (len <= 0) return false;
 
     // ATS 诊断：TL, T0, [TA], [TB], [TC], historical bytes
-    // 【2026-12-11 对照 huawei-epd-pn532 修正位序】
-    // ISO14443-4 的 T0 布局是：0x80=Y(1)、0x40=TC 存在、0x20=TB 存在、0x10=TA 存在、
-    // 低 4 位 = FSCI。此前按"(T0>>4)&0x0F"读的是 TA/TB/TC 存在位，FSCI 一直读错
-    // （实测 A1/A0 两块屏 T0=0x78 → 真值 FSCI=8/FSC=4096，被误读成 7/2048）。
-    // TB 给出 FWI/SFGI：FWT = 4096/13560 × 2^FWI，屏幕延时应答（S(WTX)）按 FWT×WTXM 计。
+    // ISO14443-4 的 T0：0x80=Y(1)、0x40=TC、0x20=TB、0x10=TA 存在，低 4 位才是 FSCI。
+    // 早期按 (T0>>4)&0x0F 读 FSCI 是错的（本屏 T0=0x78 → 真值 FSCI=8/FSC=4096）。
+    // TB 给 FWI/SFGI：FWT = 4096/13560 × 2^FWI，屏幕的延时应答按 FWT×WTXM 计。
     if (len >= 2) {
         uint8_t t0 = buf[1];
         int fsci = t0 & 0x0F;
@@ -200,13 +190,10 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
         int rack_retries = 0;
         int spi_fail_count = 0;                // 本地发送失败次数（与空中失步分开统计）
         uint8_t base_block = s_block_number;   // 本 APDU 初始块号
-        // 【2026-12-11 02:0x 修正】传输层不再做"多次连发"。
-        // 权威实现（PanelProtocol.java）对单个 D3 包只等 5000ms、从不重发，因为它面对的是
-        // 同一个屏幕：每收到一个块末包，屏幕要解压 2000 字节并写帧缓存，这段时间它对
-        // APDU 完全沉默。此前的做法是 800ms 超时 + 3 次连发（间隔 120ms），等于在屏幕
-        // 正忙的窗口里连续丢帧进去，把这帧越推越远，最后连 ISO-DEP 都失步。
-        // 现在：一次超时就是一次完整 5s 等待；仍无应答只补发【一次】（间隔 250ms 纯载波），
-        // 再不行立刻返回，交给上层用 DE 探活判断"是忙还是死"。
+        // 传输层不做"多次连发"：屏幕每收一个块末包要解压 2000 字节 + 写帧缓存，
+        // 期间对 APDU 完全沉默。在正忙的窗口里连续丢帧只会把这帧越推越远，最后失步。
+        // 一次超时 = 一次完整等待；仍无应答只补发一次（250ms 纯载波），再不行就返回，
+        // 由上层判断"是忙还是死"。
         const int max_chunk_retries = 1;
         const int retry_gap_ms = 250;          // 期间射频场保持开启 = 纯载波回血
         // 本地 SPI 失败允许比空中重传多试几次：这类失败不消耗屏幕侧状态，纯属本地重试。
@@ -269,47 +256,25 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                 continue;
             }
 
-            // S(WTX)
-            // 【2026-12-11 04:5x 关键修正：窗口给足 + 连续应答】
-            // monitor_test8.txt（A0 屏）拿到了决定性证据：
-            //   S(WTX) #1: panel asked WTXM=1 -> replying 0xFA/WTXM
-            //   WTX ack sent, follow-up rx_len=0
-            // 屏幕【确实收到了 D4】并主动申请延时 —— 这是 D4 被受理的第一份直接证据。
-            // 但我们只等了 1500ms 就判"无最终响应"，而 D4 自己声明的 precharge 是 2000ms，
-            // 差 500ms 把屏幕的 9000 关在门外。
-            // 根本错误：把 WTXM 当成了"屏幕愿意等多久"。WTXM 只是"再给我 FWT×WTXM"，
-            // 屏幕总共需要多久与它无关；D4 的真实时间预算在上层（power_ms + 8000ms）。
-            // 现在：窗口直接取上层预算（>=4s，D4 实际 10s），且允许屏幕连续申请多次 WTX
-            // （逐个应答），直到它给出 I-block，或者真的静默满一个完整窗口。
+            // S(WTX)：屏幕收到命令、正在处理，主动申请延时。
+            // WTXM 只表示"再给我 FWT×WTXM"，【不是】屏幕总共需要多久 —— D4 的真实预算
+            // 在上层（power_ms + 8000ms）。所以窗口取上层预算，并允许屏幕连续申请多次。
             if ((rx_frame[0] & 0xF7) == 0xF2) {
                 s_saw_wtx = true;   // 屏幕确认收到命令并声明进入处理/刷新
                 if (++wtx_count > ISODEP_MAX_WTX) return ISODEP_RC_WTX_OVERFLOW;
 
                 uint8_t wtxm = (rx_len >= 2) ? (uint8_t)(rx_frame[1] & 0x3F) : 1;
-                // 【2026-12-11 05:5x 关键修正：WTX 应答必须回 0xF2，不是 0xFA】
-                //
-                // 上一轮我按 ISO14443-4 条文把应答从 0xF2 改成 0xFA（b3=1 表示 response），
-                // monitor_test13 的实测把这条改了回来：
-                //   S(WTX) #1 -> 回 0xFA -> 500ms 内屏幕【完全沉默】
-                //   -> 发 R(NAK)(0xB2) -> 屏幕【立刻】重发 S(WTX) #2
-                // 连续 80 次都是这个节奏，一次例外都没有。
-                // 也就是说：屏幕认 0xB2（b3=0 的 R-block），却不认 0xFA（b3=1）。
-                // 它对 b3 这一位是敏感的 —— 收到 b3=1 就当作"未定义/非法 S-block"丢弃，
-                // 于是永远等不到合法应答，只能靠我们的 R(NAK) 把它的 WTX 逼出来重发。
-                //
-                // 对照参考实现 iso_dep.py：encode() 里 WTX 恒为 pcb=0xf2，且它用的正是
-                // 这块屏、这套协议，能刷成功；它的 decode() 用 pcb & 0xf7 == 0xf2 判断，
-                // 掩码把 b3 忽略掉 —— 作者显然知道真机实现并不严格区分这一位。
-                // 教科书条文在这里让位于实测：回 0xF2。
+                // 【WTX 应答必须回 0xF2，不能回 0xFA】
+                // 教科书条文说 S(WTX) 应答 b3=1 表示 response，但实测这块屏不认：
+                //   回 0xFA -> 500ms 内屏幕完全沉默；改发 R(NAK) 0xB2 -> 它立刻重发 WTX。
+                // 连续 80 次都是这个节奏。也就是说它对 b3 敏感，收到 b3=1 当非法帧丢弃。
+                // 参考实现 iso_dep.py 同样恒回 0xF2、并用 pcb & 0xF7 掩码判断 —— 实测优先。
                 uint8_t wtx_resp[2] = { 0xF2, wtxm };
 
-                // 【2026-12-11 05:4x 关键修正：短窗口 + R(NAK) 敲门】
-                // 对照 huawei-epd-pn532 的 iso_dep.py：
-                //   timeout_ms = min(fwt_ms * multiplier, FWT_MAX) + reader_delta  (~313ms)
-                //   except LinkTimeout -> retry += 1 -> outgoing = R(NAK)  （最多 2 次）
-                // 它的 WTX 之后【只等 313ms】，超时不是"继续干等"，而是主动发 R(NAK)
-                // 让屏幕把结果重发一次。所谓 60 秒只是整个 exchange 的总预算，不是单次窗口。
-                // 我们此前把总预算（10s）当成单次窗口，等于"站在门外干等"，从不敲门 ——
+                // 【WTX 之后用短窗口 + R(NAK) 敲门，不要干等】
+                // 参考实现：WTX 后只等约 313ms（FWT 309ms + 余量），超时不干等而是发 R(NAK)
+                // 让屏把结果重发一次，最多重试几次；所谓 60 秒是整趟 exchange 的总预算，
+                // 不是单次窗口。此前把总预算当单次窗口，等于"站在门外干等、从不敲门"，
                 // 这才是窗口从 1.5s 加到 10s 全无效果的真正原因。
                 const uint32_t wtx_win_ms = 500u;     // FWT(309ms) + 余量
                 const int max_rnak = 4;               // R(NAK) 敲门次数
@@ -386,10 +351,9 @@ int isodep_transceive_ex(const uint8_t *apdu, uint16_t apdu_len, uint8_t *resp, 
                     chunk_done = true;
                     break;
                 }
-                // 非链接帧收到 R(ACK)：屏幕已收到该块，只是它的应答（I-block）丢了。
-                // 按 ISO14443-4 重复块检测规则，必须用【同一个块号】重发，
-                // 屏幕会把应答重发一遍。旧实现翻转块号会把重发数据当成"下一块"收下，
-                // 从此两边块号错位 → 后续全部 TIMEOUT → 6986。
+                // 非链接帧收到 R(ACK)：屏幕已收下该块，只是它的应答丢了。
+                // 必须用【同一个块号】重发（重复块检测），屏会把应答再发一遍。
+                // 翻转块号会让它把重发当"下一块"收下，两边块号从此错位 → 后续全 TIMEOUT。
                 rack_retries++;
                 if (rack_retries > max_chunk_retries) return ISODEP_RC_RACK_OVERFLOW;
                 memcpy(tx_frame, orig_tx_frame, orig_tx_len);
