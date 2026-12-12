@@ -37,25 +37,11 @@ extern "C" {
 #define EPD_D3_SUBPACKET_GAP_MS 12
 #define EPD_D3_BLOCK_GAP_MS     500
 
-// ================= D4 报文：按屏型分档 =================
-//
-// 报文格式 `F0 D4 <0x80 | power/100> <check?0x00:0x80> 00`。
-//
-// 【为什么要分档】A1 屏一切正常，A0 屏的失败形态固定是"只闪一下、在保场结束前就停"，
-// 且与充电时长完全无关（延长预充/D4 前回血都不改变）。两块屏在 D1 里自报的 48 字节
-// TLV 连 UID 都完全相同，固件无法自行分辨，只能由前端"设置 · 屏幕型号"随上传告知。
-// 既然除 D4 报文之外的所有时间参数 A1 都能刷出画面，A0 就先只换这一条报文试。
-//
-// A1（直通档）：F0 D4 94 80 00 = power 2000ms + Fast Mode(0x80)。
-//   与两份实测能刷出画面的实现（huawei-epd-pn532 的 build_refresh_command 默认值、
-//   D4U 的 HUAWEI_REFRESH）逐字节一致，不要动。
-// A0（列交错档）：F0 D4 85 00 00 = power 500ms + Official Check(0x00)。
-//   试验值：走屏幕自己的官方检查流程，把"是否允许起刷"的判断交给屏，
-//   不再用主机侧的 Fast Mode 假定。保场时长一律不动（见 EPD_D4_OK_POLL_SECONDS）。
-#define EPD_D4_POWER_MS          2000
-#define EPD_D4_OFFICIAL_CHECK    false   // false -> 第 4 字节 0x80 (Fast Mode)
-#define EPD_D4_POWER_MS_A0       500
-#define EPD_D4_OFFICIAL_CHECK_A0 true    // true  -> 第 4 字节 0x00 (Official Check)
+// D4 报文里的高压泵预充脉宽（单位 100ms，合法范围 100~12700）。
+// 报文固定 `F0 D4 94 80 00`，即 power=2000ms，与两份实测能刷出画面的实现
+// （huawei-epd-pn532 的 build_refresh_command 默认值、D4U 的 HUAWEI_REFRESH）逐字节一致。
+// 500ms（0x85）也能拿到 9000，但没人验证过它能否刷完 —— 这个字节不要再动。
+#define EPD_D4_POWER_MS 2000
 
 // D4 之前的纯载波余量（不调制，只给屏充储能电容）。
 // 参考实现是 0（D3 结束直接发 D4），这里留 1.5s 作为传输收尾。
@@ -65,9 +51,7 @@ extern "C" {
 #define EPD_PRE_D4_CARRIER_MS 1500
 
 // D4 等最终应答的兜底预算（屏幕一帧都不回时用）。
-// S(WTX) 之后的等待由传输层按 WTXM 窗口控制，这里只兜底 max(power,2000) + 8s ≈ 10s
-// —— 用下限 2000 而不是实际脉宽，是为了让 A0 的 500ms 报文也拿到同样的 10s，
-// 不至于把"屏慢半拍"误判成"结果未知"。
+// S(WTX) 之后的等待由传输层按 WTXM 窗口控制，这里只兜底 power + 8s ≈ 10s。
 #define EPD_D4_TIMEOUT_EXTRA_MS 8000
 
 // 旧的"持续 DE 轮询护航"参数（epd_hold_and_keepalive 用，当前主流程不调用）。

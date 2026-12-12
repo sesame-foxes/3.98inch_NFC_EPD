@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <stdint.h>         // intptr_t：把屏型档位作为指针参数传给刷屏任务
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -47,10 +46,6 @@ static char s_status_msg[128] = "等待图片上传";
 // S(WTX) 链），那段是原子的。所以停止延迟 = 当前阻塞调用结束 + ≤100ms。
 static volatile bool s_refresh_abort_req = false;
 static volatile bool s_refresh_aborted = false;
-
-// 本轮生效的屏幕型号档位（0 = A1 直通，1 = A0 列交错），由 /upload_photo?panel= 指定。
-// 只用于选 D4 报文形态 + 在 /api/status 里回显，让前端能确认"这一轮到底按哪种屏发的"。
-static volatile int s_panel_used_a0 = 0;
 
 // Pure RAM packet stream buffer (112 KB static DRAM buffer, zero Flash erase/wear)
 #define EPD_RAM_MAX_LEN     (112 * 1024)
@@ -369,11 +364,6 @@ static void refresh_abort_exit_impl(const char *where, bool post_d4)
 // 22 低于 WiFi（beacon 不断）又远高于 HTTP/DNS（探测请求插不进 SPI 时序）。
 static void nfc_refresh_worker_task(void *pvParameters)
 {
-    // 屏型由前端"设置 · 屏幕型号"随上传带上来（0 = A1 直通档，1 = A0 列交错档），
-    // 只影响 D4 报文形态，不影响任何时间参数。
-    int panel_a0 = (int)(intptr_t)pvParameters;
-    s_panel_used_a0 = panel_a0;
-
     if (!pn5180_hal_is_ready()) {
         snprintf(s_status_msg, sizeof(s_status_msg), "NFC 射频前端未就绪（PN5180 初始化失败），无法刷屏！");
         s_refresh_error = true;
@@ -738,17 +728,11 @@ static void nfc_refresh_worker_task(void *pvParameters)
     // 重发会让屏【重新开始一次完整刷新】，接着被安全断电硬切断 → 半幅/残影。
     // WTX 之后即使拿到最终状态字也不能凭静默定罪，DE 才是"有没有真的在刷"的判据。
     // D4 之后【不要再有任何发射】，让屏安静把刷新走完。
-    //
-    // 【报文按屏型分档】A1 走 F0 D4 94 80 00（2000ms + Fast Mode），已实测能刷出画面；
-    // A0 走 F0 D4 85 00 00（500ms + Official Check），把"能否起刷"交给屏自己判定。
-    // 除这一条报文外，所有时间参数（预充、回血、保场）A0 与 A1 完全相同，不要分档。
-    uint16_t d4_power = panel_a0 ? EPD_D4_POWER_MS_A0 : EPD_D4_POWER_MS;
-    bool d4_official = panel_a0 ? EPD_D4_OFFICIAL_CHECK_A0 : EPD_D4_OFFICIAL_CHECK;
-    printf("\n[Stage 5/6] 触发高压电泳软启动指令 (屏型=%s, D4: Precharge=%dms, %s, 单次发送)...\n",
-           panel_a0 ? "A0 列交错" : "A1 直通", d4_power,
-           d4_official ? "Official Check" : "Fast Mode");
+    // 报文是 F0 D4 94 80 00（power=2000ms），与两份能刷出画面的实现逐字节一致。
+    printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4: Precharge=%dms, 单次发送)...\n",
+           EPD_D4_POWER_MS);
     snprintf(s_status_msg, sizeof(s_status_msg),
-             "触发刷新：%s 屏 D4 预充 %d ms...", panel_a0 ? "A0" : "A1", d4_power);
+             "正在触发高压电泳刷新 (D4 预充 %d ms)...", EPD_D4_POWER_MS);
     s_progress_percent = 85;
     // D4 是"不可撤销"的分界线：一旦屏幕回了 9000，它就开始动电泳，此时再停止只能
     // 把它停在半路（画面残缺）。所以停止请求必须在 D4 之前生效 —— 这是最后一个
@@ -756,7 +740,7 @@ static void nfc_refresh_worker_task(void *pvParameters)
     if (s_refresh_abort_req) {
         refresh_abort_exit("D4 之前");
     }
-    int d4_rc = epd_trigger_refresh(d4_power, d4_official);
+    int d4_rc = epd_trigger_refresh(EPD_D4_POWER_MS, false);
     printf("[EPD D4] rc=%d (1=9000 confirmed, 2=accepted/pending DE, 3=unknown->DE decides, 0=rejected) AGC=%u\n",
            d4_rc, pn5180_get_agc());
 
@@ -1518,24 +1502,23 @@ static esp_err_t index_get_handler(httpd_req_t *req)
 // GET /api/status -> 轮询当前墨水屏刷新进度与状态
 static esp_err_t status_get_handler(httpd_req_t *req)
 {
-    // 缓冲 448：s_status_msg 可到 127 字节，再加 busy/percent/done/error/aborted/agc/rf/panel
-    // 八个字段，384 已贴上限，加 panel 后必须再放宽，否则 snprintf 会静默截断 JSON。
-    char json_buf[448];
+    // 缓冲 384：s_status_msg 可到 127 字节，再加 busy/percent/done/error/aborted/agc/rf
+    // 七个字段，320 已贴近上限，加 AGC 后必须再放宽，否则 snprintf 会静默截断 JSON。
+    char json_buf[384];
     // AGC 只在射场开着时才有意义：场关闭时寄存器里是上一轮的残留值，
     // 直接给前端看会让人以为"场还在"，所以这里明确区分 rf=0。
     bool rf_on = pn5180_is_rf_on();
     unsigned agc = rf_on ? pn5180_get_agc() : 0;
     snprintf(json_buf, sizeof(json_buf),
              "{\"busy\":%s,\"percent\":%d,\"status\":\"%s\",\"done\":%s,\"error\":%s,"
-             "\"aborted\":%s,\"agc\":%u,\"rf\":%d,\"panel\":\"%s\"}",
+             "\"aborted\":%s,\"agc\":%u,\"rf\":%d}",
              s_refresh_busy ? "true" : "false",
              s_progress_percent,
              s_status_msg,
              s_refresh_done ? "true" : "false",
              s_refresh_error ? "true" : "false",
              s_refresh_aborted ? "true" : "false",
-             agc, rf_on ? 1 : 0,
-             s_panel_used_a0 ? "A0" : "A1");
+             agc, rf_on ? 1 : 0);
 
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -1607,32 +1590,11 @@ static esp_err_t reboot_post_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-// 解析上传地址上的 ?panel=A0 / A1 / A0x（A0x 是前端留档档位，物理上仍是 A0 屏）。
-// 缺失或无法识别时按 A1 处理 —— 那是"原有行为"，等于没切档，不会因为一次
-// 参数丢失就给 A1 屏发出 A0 的报文。
-static int panel_query_is_a0(httpd_req_t *req)
-{
-    char query[32];
-    char val[8] = {0};
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
-        return 0;
-    }
-    if (httpd_query_key_value(query, "panel", val, sizeof(val)) != ESP_OK) {
-        return 0;
-    }
-    char c0 = val[0];
-    char c1 = val[1];
-    if (c0 == 'a') c0 = 'A';
-    return (c0 == 'A' && c1 == '0') ? 1 : 0;
-}
-
 // POST /upload_photo -> 流式接收数据直接写入 RAM 内存缓冲区 (0 Flash 擦写、0 磨损、毫秒级响应)
 static esp_err_t upload_post_handler(httpd_req_t *req)
 {
     int total_len = req->content_len;
     ESP_LOGI(TAG, "Incoming upload stream (RAM direct): content_len = %d", total_len);
-    int panel_a0 = panel_query_is_a0(req);
-    ESP_LOGI(TAG, "Panel type from front-end: %s", panel_a0 ? "A0 (interleaved)" : "A1 (direct)");
 
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -1694,11 +1656,9 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     s_refresh_aborted = false;
     s_progress_percent = 20;
     snprintf(s_status_msg, sizeof(s_status_msg), "已接收 %d 个分包 (RAM 内存直传)，准备刷屏...", pkt_count);
-    s_panel_used_a0 = panel_a0;     // 串口 'r' 重刷沿用同一档位
 
-    // 3. 启动异步电泳护航任务（屏型作为参数传入，任务内据此选 D4 报文）
-    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096,
-                (void *)(intptr_t)panel_a0, 22, NULL);
+    // 3. 启动异步电泳护航任务
+    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 22, NULL);
 
     char resp_buf[128];
     snprintf(resp_buf, sizeof(resp_buf),
@@ -1748,8 +1708,7 @@ bool wifi_portal_start_ram_refresh(int total_len)
     s_progress_percent = 20;
     snprintf(s_status_msg, sizeof(s_status_msg), "已接收 %d 个分包 (RAM 内存直传)，准备刷屏...", pkt_count);
 
-    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096,
-                (void *)(intptr_t)s_panel_used_a0, 22, NULL);
+    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 22, NULL);
     return true;
 }
 
@@ -1771,8 +1730,7 @@ bool wifi_portal_trigger_ram_refresh(void)
     s_progress_percent = 20;
     snprintf(s_status_msg, sizeof(s_status_msg), "正在重新触发 RAM 图像刷新 (%d 分包)...", s_packet_count);
 
-    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096,
-                (void *)(intptr_t)s_panel_used_a0, 22, NULL);
+    xTaskCreate(nfc_refresh_worker_task, "nfc_ram_escort", 4096, NULL, 22, NULL);
     return true;
 }
 

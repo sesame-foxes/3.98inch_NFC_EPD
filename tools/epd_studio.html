@@ -363,8 +363,8 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
           <div class="tune-row">
             <span class="tune-lbl">屏幕型号</span>
             <select id="s_panel" class="rot-select" onchange="onPanelTypeChange()">
-              <option value="A1">A1 屏（直通 · D4 94 80 00 · 实测正常）</option>
-              <option value="A0" selected>A0 屏（列交错 · D4 85 00 00 试验）</option>
+              <option value="A1">A1 屏（直通 · 实测正常）</option>
+              <option value="A0" selected>A0 屏（列交错 · 标定图实测确定）</option>
               <option value="A0x">A0 屏 · 参考交错公式（留档 · 会左右对调）</option>
             </select>
           </div>
@@ -594,12 +594,7 @@ function onScreenRotChange() {
   }
 }
 
-/* ---------------- 屏幕型号切换 ----------------
- * 这个档位管两件事，缺一不可：
- *   1) 浏览器端物理列映射（A0 隔一块取一块 / A1 直通）
- *   2) 随上传带给固件的 D4 报文形态（A0: F0 D4 85 00 00 / A1: F0 D4 94 80 00）
- * 两块屏自报的 D1 信息连 UID 都一样，固件无法自行分辨，切档后必须重新刷一次才生效。
- */
+/* ---------------- 屏幕型号切换 ---------------- */
 function onPanelTypeChange() {
   g_panel_type = document.getElementById('s_panel').value;
 }
@@ -1832,11 +1827,9 @@ function startUploadAndRefresh() {
         `（点阵的 ${(stats.ratio * 100).toFixed(1)}%，约 ${estSec} 秒），正在下发至 ESP32...`;
 
       // 4. 直接通过 POST /upload_photo 下发至 ESP32 (Flash 0内存流式固化)
-      //    屏型必须随请求带上去：两块屏 D1 自报的 TLV 完全一致（连 UID 都相同），
-      //    固件无法自己分辨 A0/A1，只能靠这里告知 —— 它决定 D4 用哪一条报文。
       const xhr = new XMLHttpRequest();
       g_upload_xhr = xhr;
-      xhr.open('POST', '/upload_photo?panel=' + encodeURIComponent(g_panel_type), true);
+      xhr.open('POST', '/upload_photo', true);
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.timeout = 60000;
 
@@ -2364,11 +2357,7 @@ function updateAgcLine(d){
       el.textContent = 'AGC 0 · 场未就绪';
       el.classList.remove('on');
     }else{
-      // 刷屏中把固件实际生效的屏型一起显示：两块屏 D1 自报一致，固件只能听前端的，
-      // 这里是唯一能确认"档位真的传过去了、这一轮用的是哪条 D4 报文"的地方。
-      let tail = d.busy ? ' · 刷屏中' : ' · 待命';
-      if(d.busy && d.panel) tail += ' · ' + d.panel;
-      el.textContent = 'AGC ' + v + tail;
+      el.textContent = 'AGC ' + v + (d.busy ? ' · 刷屏中' : ' · 待命');
       el.classList.add('on');
     }
   }else{
