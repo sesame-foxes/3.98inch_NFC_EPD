@@ -333,6 +333,14 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
             <span>测试用图</span>
             <button type="button" class="btn-solid" id="btn_calib_a1" title="测试用图（calib_a1：四色四象限 + 刻度尺）" onclick="fillCanvasCalibA1()"></button>
           </div>
+          <div class="tune-row">
+            <span class="tune-lbl">屏幕型号</span>
+            <select id="s_panel" class="rot-select" onchange="onPanelTypeChange()">
+              <option value="A1">A1 屏（直通 · 实测正常）</option>
+              <option value="A0" selected>A0 屏（列交错 · 标定图实测确定）</option>
+              <option value="A0x">A0 屏 · 参考交错公式（留档 · 会左右对调）</option>
+            </select>
+          </div>
           <button type="button" class="btn-secondary" style="width:100%;margin-top:10px" onclick="fillCanvasCalib()">
             <svg class="i" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM4 12h16M12 4v16"/></svg>列标定图（一次测出屏幕列映射）
           </button>
@@ -362,14 +370,6 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
               <option value="1" selected>竖屏 90° (552×768 顺时针竖放)</option>
               <option value="2">倒置横屏 180° (768×552)</option>
               <option value="3">反向竖屏 270° (552×768 逆时针竖放)</option>
-            </select>
-          </div>
-          <div class="tune-row">
-            <span class="tune-lbl">屏幕型号</span>
-            <select id="s_panel" class="rot-select" onchange="onPanelTypeChange()">
-              <option value="A1">A1 屏（直通 · 实测正常）</option>
-              <option value="A0" selected>A0 屏（列交错 · 标定图实测确定）</option>
-              <option value="A0x">A0 屏 · 参考交错公式（留档 · 会左右对调）</option>
             </select>
           </div>
           <div class="tune-row">
