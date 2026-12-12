@@ -742,7 +742,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
     // 重发会让屏【重新开始一次完整刷新】，接着被安全断电硬切断 → 半幅/残影。
     // WTX 之后即使拿到最终状态字也不能凭静默定罪，DE 才是"有没有真的在刷"的判据。
     // D4 之后【不要再有任何发射】，让屏安静把刷新走完。
-    // 报文是 F0 D4 94 80 00（power=2000ms），与两份能刷出画面的实现逐字节一致。
+    // 报文由 EPD_D4_POWER_MS 生成，当前为 F0 D4 B0 80 00（power=4800ms，能量实验值）；
+    // 参考实现的原始值是 2000ms（0x94），改动依据见 epd_protocol.h 该宏上方注释。
     printf("\n[Stage 5/6] 触发高压电泳软启动指令 (D4: Precharge=%dms, 单次发送)...\n",
            EPD_D4_POWER_MS);
     snprintf(s_status_msg, sizeof(s_status_msg),
