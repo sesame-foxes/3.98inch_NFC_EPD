@@ -429,7 +429,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
           <button type="button" class="btn-primary" id="btn_connect" style="margin-top:10px" onclick="wifiConnectManual()">
             <div class="btn-primary-content"><span>连接</span></div>
           </button>
-          <div class="wifi-tip" id="wifi_tip">连接约需 5~15 秒。成功后本页会显示设备 IP——但手机/电脑此刻还连着板子热点，要切到同一个路由器才能打开那个地址。</div>
+          <div class="wifi-tip" id="wifi_tip">连接约需 5~15 秒，期间热点可能短暂中断（板子只有一个射频，要切到路由器信道），页面会自行恢复。成功后这里会显示设备 IP——把它记下来，手机/电脑切到同一个 Wi-Fi 再用那个地址打开本页。</div>
         </div>
 
         <div class="card">
@@ -2059,7 +2059,8 @@ async function wifiScan(){
       });
     }
   }catch(e){
-    list.innerHTML = '<div class="wifi-tip">扫描失败：' + wifiEsc(e.message || e) + '</div>';
+    list.innerHTML = '<div class="wifi-tip">扫描失败：' + wifiEsc(e.message || e)
+                   + '。扫描时热点会短暂中断，先在手机 Wi-Fi 列表里重连「EPD-3.98-NFC」再试一次。</div>';
   }finally{
     btn.disabled = false;
     btn.textContent = '扫描周围的 Wi-Fi';
@@ -2082,25 +2083,34 @@ async function wifiConnect(ssid, pass){
       body   : new URLSearchParams({ssid: ssid, password: pass || ''}).toString()
     });
 
-    let d = null, waited = 0;
+    // ESP32 只有一个射频：STA 连上路由器时，AP 会被拉到路由器所在信道，
+    // 手机这边会出现 1~3 秒断流。所以轮询必须容忍单次请求失败，
+    // 否则正好在切信道那一刻 fetch 失败，会被误判成"连接失败"。
+    let d = null, waited = 0, misses = 0;
     while(waited < WIFI_POLL_MAX){
       await new Promise(r => setTimeout(r, WIFI_POLL_MS));
       waited++;
-      d = await wifiRefreshStatus();
-      if(d && (d.state === 'connected' || d.state === 'failed')) break;
+      // wifiRefreshStatus 内部已经把网络异常吞成 null，所以这里按返回值判断
+      try{ d = await wifiRefreshStatus(); }catch(e){ d = null; }
+      if(!d){ misses++; continue; }
+      if(d.state === 'connected' || d.state === 'failed') break;
     }
 
     if(d && d.state === 'connected'){
       tip.innerHTML = '已连上，设备地址 <b class="mono">http://' + wifiEsc(d.ip) + '/</b>。'
-                    + '手机/电脑切到同一个 Wi-Fi 后直接打开这个地址即可。';
+                    + '手机/电脑切到同一个 Wi-Fi 后直接打开这个地址即可（把地址记下来）。';
     }else if(d && d.state === 'failed'){
       tip.textContent = '连接失败：' + (d.reason_text || '未知原因')
                       + '。检查密码，或让板子离路由器近一些再试。';
+    }else if(misses >= WIFI_POLL_MAX - 2){
+      // 全程都连不上后端：多半是热点切信道后再没回到手机
+      tip.textContent = '与设备失联了。板子可能已经连上路由器并把热点切到了别的信道，'
+                      + '请到手机 Wi-Fi 列表里重新连「EPD-3.98-NFC」，再刷新本页看结果。';
     }else{
       tip.textContent = '等待超时，设备仍未连上。热点 192.168.4.1 依然可用，可以重试。';
     }
   }catch(e){
-    tip.textContent = '请求失败：' + (e.message || e);
+    tip.textContent = '请求失败：' + (e.message || e) + '。设备热点可能正在切换信道，重连热点后刷新本页再试。';
   }finally{
     btn.disabled = false;
   }
