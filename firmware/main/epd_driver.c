@@ -201,13 +201,20 @@ int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
         0x00
     };
 
-    printf("[EPD Driver] Sending D4 Refresh Command (Precharge=%dms, Mode=%s, single shot)...\n",
-           power_ms, official_check ? "Official Check (0x00)" : "Fast Mode (0x80)");
+    // 报文逐字节打出来：A0/A1 分档后，串口里第一眼要能确认"这一轮到底发了哪一条"，
+    // 否则刷不出来时还得回头翻代码猜。
+    printf("[EPD Driver] Sending D4 Refresh Command (Precharge=%dms, Mode=%s) = "
+           "%02X %02X %02X %02X %02X ...\n",
+           power_ms, official_check ? "Official Check (0x00)" : "Fast Mode (0x80)",
+           d4_cmd[0], d4_cmd[1], d4_cmd[2], d4_cmd[3], d4_cmd[4]);
 
     uint8_t resp[32];
     // return_on_wtx=false：WTX 之后继续等最终响应（原因见函数上方注释）。
-    // 预算 power + 8s ≈ 10s，与参考实现对 D4 做单次 exchange 的口径一致。
-    uint32_t timeout = (uint32_t)power_ms + EPD_D4_TIMEOUT_EXTRA_MS;
+    // 预算按 max(power, 2000) + 8s 算：A0 的报文虽然是 500ms 预充，但"屏收下命令后多久
+    // 才回最终状态字"与预充脉宽无关（A1 的 2000ms 就是 10s 预算）。若按 500+8s 只给 8.5s，
+    // 一个正常的慢应答会被判成"未知"，反而把可能成功的一轮推进关场重开的兜底路径。
+    uint32_t base_ms = (power_ms < 2000) ? 2000 : power_ms;
+    uint32_t timeout = base_ms + EPD_D4_TIMEOUT_EXTRA_MS;
     int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, false);
 
     if (len == ISODEP_RC_WTX_ACCEPTED) {
