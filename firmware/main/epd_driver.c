@@ -206,9 +206,8 @@ int epd_trigger_refresh(uint16_t power_ms, bool official_check) {
 
     uint8_t resp[32];
     // return_on_wtx=false：WTX 之后继续等最终响应（原因见函数上方注释）。
-    // 预算 power + 8s（2000ms 时约 10s，当前 4800ms 实验值约 12.8s），
-    // 与参考实现对 D4 做单次 exchange 的口径一致。超时只表示"窗口内没等到终态字"，
-    // 上层按 rc=2/3 交给 DE 反推，不据此判死。
+    // 预算 power + 8s（2000ms 时约 10s），与参考实现对 D4 做单次 exchange 的口径一致。
+    // 超时只表示"窗口内没等到终态字"，上层按 rc=2/3 交给 DE 反推，不据此判死。
     uint32_t timeout = (uint32_t)power_ms + EPD_D4_TIMEOUT_EXTRA_MS;
     int len = isodep_transceive_ex(d4_cmd, sizeof(d4_cmd), resp, sizeof(resp), timeout, false);
 
