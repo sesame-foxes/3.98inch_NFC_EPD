@@ -5,10 +5,22 @@
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 static spi_device_handle_t s_spi_dev = NULL;
 static bool s_hal_ready = false;
 static volatile bool s_rf_on = false;   // 射频场是否在发射（供 /api/status 判断 AGC 是否有效）
+
+// PN5180 的总线互斥。
+//
+// 【必须存在】NSS 是普通 GPIO，由我们手动拉低/拉高，ESP-IDF 的 SPI 驱动只锁
+// SPI 传输本身，不锁 NSS，所以两个任务并发访问会交错事务：
+//   httpd 任务(prio 5) 拉低 NSS -> 被 NFC worker(prio 22) 抢占 -> 后者也拉低 NSS
+//   并开始发自己的命令字节 -> PN5180 把两帧拼成一条，整条命令错位。
+// 现场表现：/api/status 读 AGC 返回 0，同时寻卡 stage=1/2 一直失败。
+// 这条路径是本轮新增 AGC 显示后才出现的（此前没有任何 HTTP 端点碰 SPI）。
+static SemaphoreHandle_t s_spi_mutex = NULL;
+#define PN5180_SPI_LOCK_TIMEOUT_MS 3000
 
 // PN5180 单次 SPI 帧上限：SEND_DATA(1) + valid_bits(1) + 最多 258 字节载荷 = 260，
 // 与芯片 FIFO 深度一致。任何超过此值的长度都会在 SPI 层被截断或越界。
@@ -26,7 +38,7 @@ static bool wait_busy_level(int level, uint32_t timeout_ms) {
     return true;
 }
 
-bool pn5180_command(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len) {
+static bool pn5180_command_locked(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len) {
     // 防御：长度必须为 size_t（uint8_t 会让 256 截断成 0，SPI 事务被 IDF 拒绝）
     if (tx_len > PN5180_MAX_SPI_FRAME || rx_len > PN5180_MAX_SPI_FRAME) return false;
     if (tx == NULL && tx_len > 0) return false;
@@ -94,6 +106,22 @@ bool pn5180_command(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len
     return true;
 }
 
+// 对外统一入口：串行化所有 PN5180 访问。
+// 加锁范围覆盖整个"拉低 NSS -> 传输 -> 释放 NSS -> 等 BUSY"序列，因为 NSS 是
+// 手动 GPIO，只有把整段都关进临界区，才不会被另一个任务从中间插进来。
+bool pn5180_command(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len) {
+    // init 早期（mutex 尚未创建）只有单任务在跑，无需加锁
+    if (s_spi_mutex == NULL) return pn5180_command_locked(tx, tx_len, rx, rx_len);
+
+    if (xSemaphoreTake(s_spi_mutex, pdMS_TO_TICKS(PN5180_SPI_LOCK_TIMEOUT_MS)) != pdTRUE) {
+        printf("[PN5180] SPI 总线锁超时 %dms，本次访问放弃\n", PN5180_SPI_LOCK_TIMEOUT_MS);
+        return false;
+    }
+    bool ok = pn5180_command_locked(tx, tx_len, rx, rx_len);
+    xSemaphoreGive(s_spi_mutex);
+    return ok;
+}
+
 bool pn5180_read_register(uint8_t reg, uint32_t *val) {
     uint8_t cmd[2] = { CMD_READ_REGISTER, reg };
     uint8_t rx[4] = {0};
@@ -144,13 +172,22 @@ bool pn5180_rf_field_on(void) {
     if (!pn5180_command(cmd, sizeof(cmd), NULL, 0)) return false;
 
     uint32_t irq = 0;
+    bool rfon = false;
     int64_t start = esp_timer_get_time();
     while ((esp_timer_get_time() - start) < 1500000) {
-        if (pn5180_read_register(REG_IRQ_STATUS, &irq) && (irq & IRQ_TX_RFON)) break;
+        if (pn5180_read_register(REG_IRQ_STATUS, &irq) && (irq & IRQ_TX_RFON)) { rfon = true; break; }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     pn5180_write_register(REG_IRQ_CLEAR, IRQ_TX_RFON);
-    s_rf_on = true;
+    // 只有真收到 TX_RFON 才算场起来了。以前无条件置 true，结果是"场没起也报开着"，
+    // /api/status 于是一边显示 rf=1、一边 AGC=0，把人引向错误的排查方向。
+    s_rf_on = rfon;
+    if (!rfon) {
+        printf("[PN5180 HAL] RF_ON 已下发但 1.5s 内未见 TX_RFON（irq=0x%08lX AGC=%u）-> 场未起\n",
+               (unsigned long)irq, pn5180_get_agc());
+    }
+    // 仍返回 true：这里的语义是"命令已下发"，不因一次未起场就让上层判 HAL 未就绪。
+    // 场是否真的起来由 pn5180_is_rf_on() 反映，寻卡循环据此重试。
     return true;
 }
 
@@ -257,6 +294,14 @@ int pn5180_transceive_rf(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t r
 }
 
 bool pn5180_hal_init(void) {
+    // 必须最先创建：之后所有 SPI 访问都要经过它串行化
+    if (s_spi_mutex == NULL) {
+        s_spi_mutex = xSemaphoreCreateMutex();
+        if (s_spi_mutex == NULL) {
+            printf("[PN5180 HAL] SPI 互斥锁创建失败，多任务并发访问将无法保护\n");
+        }
+    }
+
     gpio_config_t out_conf = {
         .pin_bit_mask = (1ULL << PIN_PN5180_NSS) | (1ULL << PIN_PN5180_RST),
         .mode = GPIO_MODE_OUTPUT,

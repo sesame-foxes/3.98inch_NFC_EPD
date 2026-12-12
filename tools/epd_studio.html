@@ -2351,8 +2351,15 @@ function updateAgcLine(d){
   const el = document.getElementById('agc_txt');
   if(!el || !d) return;
   if(d.rf){
-    el.textContent = 'AGC ' + (d.agc|0) + (d.busy ? ' · 刷屏中' : ' · 待命');
-    el.classList.add('on');
+    const v = d.agc | 0;
+    if(v === 0){
+      // 场开着却读到 0：SPI 读失败或场没真正起来。不给"刷屏中"这种误导文案
+      el.textContent = 'AGC 0 · 场未就绪';
+      el.classList.remove('on');
+    }else{
+      el.textContent = 'AGC ' + v + (d.busy ? ' · 刷屏中' : ' · 待命');
+      el.classList.add('on');
+    }
   }else{
     el.textContent = 'AGC -- · 射频关闭';
     el.classList.remove('on');

@@ -156,8 +156,21 @@ static void on_escort_progress(int current_sec, int total_sec, uint16_t agc, boo
 
 static bool nfc_poll_card(uint8_t *uid, uint8_t *sak, int max_polls)
 {
+    // RF_ON 命令下发 != 场真的起来（SPI 错位、芯片异常都会让 TX_RFON 等不到）。
+    // 场没起时后面 20 次寻卡全是白探，现场现象就是"AGC 恒为 0 + 卡在寻卡"。
+    // 这里显式确认一次，失败就重发命令，避免在无场状态下空转。
     pn5180_rf_field_on();
     vTaskDelay(pdMS_TO_TICKS(150));
+    if (!pn5180_is_rf_on()) {
+        printf("[NFC Poll] 开场未确认（TX_RFON 未到），重发 RF_ON 并延长稳定时间...\n");
+        vTaskDelay(pdMS_TO_TICKS(50));
+        pn5180_rf_field_on();
+        vTaskDelay(pdMS_TO_TICKS(250));
+        if (!pn5180_is_rf_on()) {
+            printf("[NFC Poll] 开场仍失败（AGC=%u）—— 后续探卡大概率落空，请查场/天线/供电\n",
+                   pn5180_get_agc());
+        }
+    }
 
     for (int i = 0; i < max_polls; i++) {
         if (iso14443a_poll_and_activate(uid, sak)) {
