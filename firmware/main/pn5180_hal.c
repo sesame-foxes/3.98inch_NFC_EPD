@@ -11,6 +11,10 @@ static spi_device_handle_t s_spi_dev = NULL;
 static bool s_hal_ready = false;
 static volatile bool s_rf_on = false;   // 射频场是否在发射（供 /api/status 判断 AGC 是否有效）
 
+// 防递归：pn5180_rf_field_on 起场失败时会调 pn5180_hal_recover，而 recover 结尾
+// 又会重新开一次场。没有这个标记，一次开不起来就会无限递归下去。
+static bool s_in_field_recover = false;
+
 // PN5180 的总线互斥。
 //
 // 【必须存在】NSS 是普通 GPIO，由我们手动拉低/拉高，ESP-IDF 的 SPI 驱动只锁
@@ -30,13 +34,15 @@ static bool s_bus_inited = false;
 #define PN5180_MAX_SPI_FRAME 260
 
 // NSS 拉低到第一个 SCLK 之间的建立时间。
-// 原值 2000µs 是"保守到过头"：ESP32-C3 单核，WiFi 任务优先级 23 高于刷屏任务的 22，
-// 这段忙等里只要被抢一次，NSS 就一直停低电平，PN5180 会把线上噪声当成后续命令字节，
-// 直接产出 RX frame discarded（protocol_err=1）；连续几次后它的 SPI 状态机错乱，
-// 后续读写全部失败（现场表现：寻卡 stage=1、AGC 恒 0）。
-// PN5180 对 NSS 建立时间的要求只有几十 µs 量级，取 200µs 已足够宽松，
-// 同时把"被抢占窗口"缩短到原来的 1/10。
-#define PN5180_NSS_SETUP_US 200
+//
+// 【不要再缩短】曾试过 200µs（理由是把被 WiFi 抢占的窗口缩短 10 倍），结果
+// 开机后第 3 次轮询就把芯片打成锁死态：BUSY 常高、命令不再受理，
+// 之后全部 stage=1、AGC=0，连 RST 脉冲都救不回（只能断电）。
+// 现象见 2026-12-13 log_a0_r2.txt：前 2 次轮询 AGC=197/198 正常，
+// 第 3 次之后 `RF_ON 已下发但 1.5s 内未见 TX_RFON`，再往后永远 stage=1。
+// PN5180 用 NSS 下降沿做帧同步，拉低后过早给时钟会被错位解析成别的命令。
+// 2000µs 是验证过多轮刷屏的既定值，与"抢占窗口"的权衡见 wait_busy_cycle()。
+#define PN5180_NSS_SETUP_US 2000
 
 static bool wait_busy_level(int level, uint32_t timeout_ms) {
     int64_t start = esp_timer_get_time();
@@ -48,6 +54,23 @@ static bool wait_busy_level(int level, uint32_t timeout_ms) {
         esp_rom_delay_us(10);
     }
     return true;
+}
+
+// NSS 拉高后的完整握手：BUSY 必须先变高（芯片开始执行），再转低（执行完毕）。
+//
+// 【为什么必须等"先变高"】PN5180 在 NSS 上升沿之后要几微秒才把 BUSY 拉高。旧实现
+// 只等 BUSY=0，采样点正好落在这几微秒里，于是一路"立即返回"，把仍在执行的命令
+// 当成已完成 —— 下一条命令插进去就被错位解析，芯片进锁死态（BUSY 常高、不再受理）。
+// 这条路径是老问题，不是 200µs 那笔改动引入的，只是后者让它更容易踩中。
+//
+// 若 2ms 内 BUSY 始终没高（芯片当拍就处理完），按"已完成"继续，不判错。
+static bool wait_busy_cycle(void) {
+    int64_t t0 = esp_timer_get_time();
+    while (gpio_get_level(PIN_PN5180_BUSY) == 0) {
+        if ((esp_timer_get_time() - t0) > 2000) break;
+        esp_rom_delay_us(5);
+    }
+    return wait_busy_level(0, PN5180_BUSY_TIMEOUT_MS);
 }
 
 static bool pn5180_command_locked(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len) {
@@ -75,14 +98,14 @@ static bool pn5180_command_locked(const uint8_t *tx, size_t tx_len, uint8_t *rx,
     }
 
     // NSS 上升沿才是 PN5180 执行命令的触发点，BUSY 随之拉高再回落。
-    // 旧实现是在 NSS 【仍为低电平】时等 BUSY=1：一旦被高优先级任务（WiFi prio=23）抢占，
+    // 旧实现在 NSS 仍为低电平时等 BUSY=1：一旦被高优先级任务（WiFi prio=23）抢占，
     // NSS 会长时间保持低电平，PN5180 可能把线上噪声当成后续命令字节，整帧被判无效
     // —— 这正是现场 RX frame discarded（长度 0 + 高位错误）的直接来源。
-    // 改为：先释放 NSS，再只等 BUSY 回落（不检测瞬态高电平，避免处理过快时漏判）。
+    // 现在改为：先释放 NSS，再走完整的"BUSY 先高后低"握手（见 wait_busy_cycle 注释）。
     gpio_set_level(PIN_PN5180_NSS, 1);
     esp_rom_delay_us(10);
 
-    if (!wait_busy_level(0, PN5180_BUSY_TIMEOUT_MS)) {
+    if (!wait_busy_cycle()) {
         return false;
     }
 
@@ -106,11 +129,11 @@ static bool pn5180_command_locked(const uint8_t *tx, size_t tx_len, uint8_t *rx,
             return false;
         }
 
-        // 同上：读完数据先释放 NSS，再等 BUSY 回落
+        // 同上：读完数据先释放 NSS，再走"BUSY 先高后低"握手
         gpio_set_level(PIN_PN5180_NSS, 1);
         esp_rom_delay_us(10);
 
-        if (!wait_busy_level(0, PN5180_BUSY_TIMEOUT_MS)) {
+        if (!wait_busy_cycle()) {
             return false;
         }
     }
@@ -181,12 +204,17 @@ bool pn5180_load_rf_config(uint8_t tx_conf, uint8_t rx_conf) {
 
 bool pn5180_rf_field_on(void) {
     const uint8_t cmd[] = { CMD_RF_ON, 0x00 };
-    if (!pn5180_command(cmd, sizeof(cmd), NULL, 0)) return false;
+    bool cmd_ok = pn5180_command(cmd, sizeof(cmd), NULL, 0);
+    if (!cmd_ok) {
+        // 以前这条失败是静默返回的，日志里只剩"TX_RFON 没来"，看不出是命令没发出去
+        // 还是发出去没执行 —— 单独打一行，避免下次又靠猜。
+        printf("[PN5180 HAL] RF_ON 命令未送达（BUSY 未回落或 SPI 失败）\n");
+    }
 
     uint32_t irq = 0;
     bool rfon = false;
     int64_t start = esp_timer_get_time();
-    while ((esp_timer_get_time() - start) < 1500000) {
+    while (cmd_ok && (esp_timer_get_time() - start) < 1500000) {
         if (pn5180_read_register(REG_IRQ_STATUS, &irq) && (irq & IRQ_TX_RFON)) { rfon = true; break; }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -194,12 +222,21 @@ bool pn5180_rf_field_on(void) {
     // 只有真收到 TX_RFON 才算场起来了。以前无条件置 true，结果是"场没起也报开着"，
     // /api/status 于是一边显示 rf=1、一边 AGC=0，把人引向错误的排查方向。
     s_rf_on = rfon;
-    if (!rfon) {
-        printf("[PN5180 HAL] RF_ON 已下发但 1.5s 内未见 TX_RFON（irq=0x%08lX AGC=%u）-> 场未起\n",
-               (unsigned long)irq, pn5180_get_agc());
+    if (rfon) return true;      // 语义是"命令已下发"，场状态看 pn5180_is_rf_on()
+
+    printf("[PN5180 HAL] RF_ON 已下发但 1.5s 内未见 TX_RFON（irq=0x%08lX AGC=%u）-> 场未起\n",
+           (unsigned long)irq, pn5180_get_agc());
+
+    // 芯片一旦进锁死态（BUSY 常高、命令不再受理），用 SPI 重试永远救不回来，
+    // 只能拉 RST。recover 结尾会重新 load_rf_config 并再开一次场，
+    // 那次的 s_rf_on 才是真实结果，所以这里不再覆盖它。
+    if (!s_in_field_recover) {
+        s_in_field_recover = true;
+        bool ok = pn5180_hal_recover();
+        s_in_field_recover = false;
+        printf("[PN5180 HAL] 起场失败 -> 硬复位%s，rf=%d AGC=%u\n",
+               ok ? "成功" : "失败", (int)s_rf_on, pn5180_get_agc());
     }
-    // 仍返回 true：这里的语义是"命令已下发"，不因一次未起场就让上层判 HAL 未就绪。
-    // 场是否真的起来由 pn5180_is_rf_on() 反映，寻卡循环据此重试。
     return true;
 }
 
@@ -390,20 +427,26 @@ bool pn5180_hal_init(void) {
     pn5180_write_register(REG_IRQ_CLEAR, 0xFFFFFFFFUL);
     pn5180_load_rf_config(0x00, 0x80);
 
-    s_hal_ready = pn5180_rf_field_on();
-    printf("[DIAG] 最终 rf_field_on()=%d\n", s_hal_ready);
+    pn5180_rf_field_on();
+    // HAL 就绪 = SPI 命令通道可用（EEPROM/寄存器都读通过），不等于"场已起"。
+    // 场状态单独由 pn5180_is_rf_on() 反映；起场失败时 rf_field_on 内部会尝试硬复位。
+    s_hal_ready = true;
+    printf("[DIAG] 最终 rf_field_on() 已下发, 场状态=%d\n", (int)pn5180_is_rf_on());
     return s_hal_ready;
 }
 
-// SPI 层故障恢复：只复位芯片，不重建 SPI 总线。
+// 芯片锁死态恢复：只复位芯片，不重建 SPI 总线。
 //
-// 现场形态（2026-12-13 日志）：D3 传输中途连续失步，重建时寻卡 45 次全部
-// stage=1（load_rf_config / 写寄存器失败），AGC 恒 0，之后 local tx fail 不断。
-// 坏掉的不是总线，是 PN5180 内部的命令解析状态机 —— 用 SPI 重试永远救不回来，
-// 只有拉 RST 让它回到上电状态。
+// 触发场景（两处调用）：
+//   1) 起场失败 —— pn5180_rf_field_on 拿不到 TX_RFON 时自动调一次（带防递归标记）；
+//   2) D3 传输失步后 —— nfc_session_recover 在 stage==1（写寄存器失败）时调用。
 //
-// 判据：复位后能读回 IRQ_STATUS 且 IDLE 位置位 = 命令通道真的通了，
-// 再重新加载 RF 配置、重开场，之后才可以重新寻卡。
+// 现场形态（2026-12-13 log_a0.txt / log_a0_r2.txt）：一旦锁死，寻卡会连续 45 次
+// stage=1、AGC=0，任何 SPI 重试都无效。坏掉的不是总线，是 PN5180 内部的命令解析
+// 状态机 —— 只有拉 RST 让它回到上电状态才可能解开。
+//
+// 判据：复位后能读回 IRQ_STATUS 且 IDLE 位置位（命令通道通了），
+// 并且重新加载 RF 配置后场真的起来（TX_RFON）——两者都成立才返回 true。
 bool pn5180_hal_recover(void)
 {
     printf("[PN5180 HAL] SPI 层故障 -> 硬件复位 + 重新加载 RF 配置...\n");
@@ -434,10 +477,13 @@ bool pn5180_hal_recover(void)
     pn5180_write_register(REG_IRQ_CLEAR, 0xFFFFFFFFUL);
     pn5180_load_rf_config(0x00, 0x80);
     s_rf_on = false;                 // 复位后场必然关闭，先清标志再重开
-    bool rf = pn5180_rf_field_on();
+    pn5180_rf_field_on();            // 返回值只代表"命令已下发"，真实场状态看 s_rf_on
+    bool rf = s_rf_on;
     printf("[PN5180 HAL] 恢复完成：irq=0x%08lX，rf=%d，AGC=%u\n",
-           (unsigned long)irq, rf, pn5180_get_agc());
-    return true;
+           (unsigned long)irq, (int)rf, pn5180_get_agc());
+    // 只有场真的起来了才算恢复成功：命令通道通了但场起不来，上层重试也是白跑，
+    // 不如把失败如实传回去，让调用方决定是报错还是提示"检查天线/供电"。
+    return rf;
 }
 
 bool pn5180_hal_is_ready(void) {
