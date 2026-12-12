@@ -38,6 +38,24 @@ static bool s_refresh_error = false;
 static int s_progress_percent = 0;
 static char s_status_msg[128] = "等待图片上传";
 
+// 【2026-12-12 23:4x】强制停止（用户点"强行停止"按钮）
+//
+// 为什么需要固件侧标志，而不是前端不理了事：
+//   httpd 与刷屏任务是两条独立的任务。前端放弃轮询，板子上的 nfc_refresh_worker_task
+//   照样会把 34 秒保场走完、还要再花 4.5 秒做安全泄放，这期间 /upload_photo 一律被
+//   s_refresh_busy 挡回 —— 用户"不想等了、想立刻重试"这个诉求在前端是做不到的，
+//   只有让板子自己中断才行。
+//
+// 语义：
+//   s_refresh_abort_req  置位 = 请 worker 在下一个可中断点退出（由 HTTP 端点写、worker 读）
+//   s_refresh_aborted    置位 = worker 已确实退出，且已关场泄放完毕（供前端区分"停止"与"失败"）
+//
+// 可中断点只放在等待/间隙处，不放在 isodep_transceive 内部：一次 transceive 最长 5s
+// （D4 的 S(WTX) 链最长约 7.5s），这一段是原子的，无法半途打断。所以停止的实际延迟
+// 是"当前这个阻塞调用结束 + ≤100ms"，最坏约 7.5 秒，正常传图阶段 <0.5 秒。
+static volatile bool s_refresh_abort_req = false;
+static volatile bool s_refresh_aborted = false;
+
 // Pure RAM packet stream buffer (112 KB static DRAM buffer, zero Flash erase/wear)
 #define EPD_RAM_MAX_LEN     (112 * 1024)
 static uint8_t s_epd_ram_buf[EPD_RAM_MAX_LEN];
@@ -303,6 +321,82 @@ static bool resume_rewind_to_block_start(int *pkt_index, int *ram_off)
  * 表现为 RX frame discarded（rx_status 高位报错、长度 0）→ 屏幕复位 → 整幅重传。
  * 22 低于 WiFi（保证 beacon/连接不丢），但远高于 HTTP/DNS，杜绝探测请求插进 SPI 时序。
  */
+/* ------------------- 刷屏流程的可中断等待 -------------------
+ *
+ * 背景：一次完整刷屏的等待被切成很多段（冷复位 800ms、预充 2s、每包 500ms 间隙、
+ * 回血 1.5s、D4 后 4s 载波、保场 34s、最后 4s 泄放），加起来 60~80 秒。用户在看到
+ * "只闪了一下 / 明显不对"时想立刻重来，只能干等。
+ *
+ * 做法：把这些长等待全部换成 refresh_wait_ms()，按 100ms 切片检查停止请求。
+ * 100ms 是权衡：再小只是白唤醒 CPU（对 34s 的保场毫无意义），再大则停止响应变钝。
+ * 唯一的硬延迟来自阻塞中的 isodep_transceive，见 s_refresh_abort_req 的注释。
+ */
+static bool refresh_wait_ms(uint32_t ms)
+{
+    while (ms > 0) {
+        if (s_refresh_abort_req) return false;
+        uint32_t step = (ms > 100) ? 100 : ms;
+        vTaskDelay(pdMS_TO_TICKS(step));
+        ms -= step;
+    }
+    return !s_refresh_abort_req;
+}
+
+// 强制停止的唯一收口。分成两种收尾，因为"D4 之前"和"D4 之后"的物理状态完全不同：
+//
+//   D4 之前（冷复位/预充/传图/回血）：屏幕还没收到刷新命令，电泳没启动，±15V 也
+//     没上电。此时【唯一正确的动作是立刻关场】—— 一帧都不发。绝对不能像正常收尾
+//     那样发 DE：本项目实测 DE 在传图阶段是非法命令（见 Stage 4 块间隙那段注释），
+//     插进 D3 序列里会被屏幕当新指令解析，最坏情况是它拿一份残缺的帧缓存起一次
+//     刷新 —— 那就等于"停止"反而触发了一次半幅刷新。关场让屏幕自己掉电复位，
+//     下一轮 Stage 0 冷复位从干净状态开始，这才是干净的停止。
+//     副作用：几乎没有延迟，点下去不到 100ms 场就断了。
+//
+//   D4 之后（探活/保场/DE 轮询）：屏幕已受理、电泳在跑、电荷泵上了 ±15V。
+//     这时不能直接断电 —— 必须走 epd_safe_shutdown() 的 4 秒载波把高压泄到 0V
+//     再关场，否则屏上残留电荷会让画面卡在半路且残影很久。代价 4.5 秒。
+//     画面残缺是不可避免的（刷新被中途切断），重新刷一次即可覆盖。
+//
+// 顺序刻意是"先收尾、后置 done/busy"：收尾期间射频还在工作（post-D4 要 4.5s），
+// 不能让 /upload_photo 误以为可以开始下一轮 —— 那会在旧场里重新寻卡。
+// 先 aborted=true 让前端立刻知道"是用户停的，不是失败"，done 等收尾完成再置位。
+static void refresh_abort_exit_impl(const char *where, bool post_d4) __attribute__((noreturn));
+static void refresh_abort_exit_impl(const char *where, bool post_d4)
+{
+    s_progress_percent = 0;
+    s_refresh_aborted = true;
+    s_refresh_error = false;       // 主动停止不算错误，前端要能区分
+    s_refresh_done = false;        // 收尾未完成前不置 done，避免前端抢跑下一轮上传
+    s_refresh_busy = true;
+
+    if (post_d4) {
+        printf("\n[ABORT] 停止请求 @ %s —— D4 已提交，刷新中途放弃，走安全泄放（约 4.5s）。\n", where);
+        printf("[ABORT] 画面可能停在半幅/残影状态，重新刷一次即可覆盖。\n");
+        snprintf(s_status_msg, sizeof(s_status_msg),
+                 "已强制停止（%s），正在关场泄放高压...", where);
+        epd_safe_shutdown();
+    } else {
+        printf("\n[ABORT] 停止请求 @ %s —— D4 尚未提交，直接关场（不发射任何帧）。\n", where);
+        printf("[ABORT] 屏幕会因失场自行掉电复位，帧缓存作废；下一轮冷复位从干净状态开始。\n");
+        snprintf(s_status_msg, sizeof(s_status_msg),
+                 "已强制停止（%s），射频已关断...", where);
+        pn5180_rf_field_off();
+    }
+
+    snprintf(s_status_msg, sizeof(s_status_msg),
+             "已强制停止（%s），射频已关断，可重新上传。", where);
+    s_progress_percent = 100;
+    s_refresh_done = true;
+    s_refresh_busy = false;
+    s_refresh_abort_req = false;
+    printf("[ABORT] 收尾完成，状态机已复位，可以立刻重新刷。\n");
+    vTaskDelete(NULL);
+}
+
+// 调用点用两个名字区分，避免"该发 DE 还是该直接关场"这件事在 14 处调用里靠记忆判断
+#define refresh_abort_exit(w)      refresh_abort_exit_impl((w), false)
+#define refresh_abort_exit_post(w) refresh_abort_exit_impl((w), true)
+
 static void nfc_refresh_worker_task(void *pvParameters)
 {
     if (!pn5180_hal_is_ready()) {
@@ -328,7 +422,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
            EPD_PRE_FLOW_RESET_MS);
     snprintf(s_status_msg, sizeof(s_status_msg), "正在冷复位屏幕（关场 %dms）...", EPD_PRE_FLOW_RESET_MS);
     pn5180_rf_field_off();
-    vTaskDelay(pdMS_TO_TICKS(EPD_PRE_FLOW_RESET_MS));
+    if (!refresh_wait_ms(EPD_PRE_FLOW_RESET_MS)) {
+        refresh_abort_exit("冷复位");
+    }
 
     // Stage 1: Card polling
     snprintf(s_status_msg, sizeof(s_status_msg), "正在寻卡 (请确保墨水屏平放在 NFC 天线正中)...");
@@ -352,7 +448,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
     printf("\n[Stage 2/6] 纯载波预充电 3.3V 储能电容母线 (2000ms)...\n");
     snprintf(s_status_msg, sizeof(s_status_msg), "已识别标签，正在对 3.3V 储能电容预充电 (2秒)...");
     s_progress_percent = 35;
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    if (!refresh_wait_ms(2000)) {
+        refresh_abort_exit("预充电");
+    }
 
     // Stage 3: ISO-DEP (RATS) + Identity + PIN Auth
     printf("\n[Stage 3/6] ISO-DEP (RATS) 握手与安全 PIN 码认证...\n");
@@ -394,6 +492,12 @@ static void nfc_refresh_worker_task(void *pvParameters)
     int session_pkt_start = 0;   // 本次会话开始的包号，用于统计"单次会话续航"
 
     while (pkt_index < s_packet_count) {
+        // 传输中最值钱的中断点：每包之间都会回到这里，点"停止"最多再等一包。
+        // 放在发包之前判断，而不是发完再判断 —— 宁可少发一包，也不要多灌一包。
+        if (s_refresh_abort_req) {
+            refresh_abort_exit("点阵传输中");
+        }
+
         if (ram_off + 7 > s_total_wire_bytes) {
             printf("\n[ERROR] RAM 分包 [%d] 偏移越界！\n", pkt_index + 1);
             snprintf(s_status_msg, sizeof(s_status_msg), "RAM 分包偏移越界！");
@@ -561,7 +665,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
                        recoveries, EPD_MAX_SESSION_RECOVER);
                 snprintf(s_status_msg, sizeof(s_status_msg),
                          "会话重建未成功，正在重试 (%d/%d)...", recoveries, EPD_MAX_SESSION_RECOVER);
-                vTaskDelay(pdMS_TO_TICKS(1500));
+                if (!refresh_wait_ms(1500)) {
+                    refresh_abort_exit("会话重建重试");
+                }
                 continue;
             }
             printf("[NFC Recover] 会话已重建（本会话续航 %d 包）\n", pkt_index - session_pkt_start);
@@ -588,7 +694,7 @@ static void nfc_refresh_worker_task(void *pvParameters)
         }
 
         if (is_last_in_block) {
-            // ===== 块间充电间隙（固定 2000ms）=====
+            // ===== 块间充电间隙（固定 EPD_D3_BLOCK_GAP_MS）=====
             // 【2026-12-11 03:0x 实测回归 · 彻底删除 DE 门控】
             // 上一版把这里改成"轮询 CMD_DE，报 IDLE 就立刻发下一块"。实测是灾难性的：
             // monitor_test1.txt 里从第 1 块起，每次块末都是 10~15 次 tx_len=6 的 DE 帧
@@ -599,7 +705,13 @@ static void nfc_refresh_worker_task(void *pvParameters)
             // 屏幕在收 D3 时状态机只认"下一个 D3 续包"，插进去的 DE 是野命令；
             // DE 只在 D4 提交之后（刷新推进阶段）才有意义，那时它才回 00/01。
             // 结论：块间只能靠固定充电间隙，不要再引入任何"查询式"门控。
-            vTaskDelay(pdMS_TO_TICKS(EPD_D3_BLOCK_GAP_MS));
+            //
+            // 【2026-12-12 23:5x】改用 refresh_wait_ms：间隙本身就是"纯载波空转"，
+            // 期间中断不损伤任何状态（真正的坑是"中途插帧"，见下面注释），
+            // 所以这里中断最安全，也正好是用户最想停的位置。
+            if (!refresh_wait_ms(EPD_D3_BLOCK_GAP_MS)) {
+                refresh_abort_exit("块间充电间隙");
+            }
         } else {
             vTaskDelay(pdMS_TO_TICKS(EPD_D3_SUBPACKET_GAP_MS));
         }
@@ -648,7 +760,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
         int steps = EPD_PRE_D4_CARRIER_MS / 500;
         uint16_t a_min = 0xFFFF, a_max = 0, a_last = 0;
         for (int i = 0; i < steps; i++) {
-            vTaskDelay(pdMS_TO_TICKS(500));
+            if (!refresh_wait_ms(500)) {
+                refresh_abort_exit("D4 前回血");
+            }
             uint16_t a = pn5180_get_agc();
             if (a > 0) {
                 if (a < a_min) a_min = a;
@@ -659,7 +773,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
                    (i + 1) * 500, EPD_PRE_D4_CARRIER_MS, a);
         }
         if (EPD_PRE_D4_CARRIER_MS % 500) {
-            vTaskDelay(pdMS_TO_TICKS(EPD_PRE_D4_CARRIER_MS % 500));
+            if (!refresh_wait_ms(EPD_PRE_D4_CARRIER_MS % 500)) {
+                refresh_abort_exit("D4 前回血");
+            }
         }
         if (a_min == 0xFFFF) a_min = 0;
         printf("[Stage 4.5]   回血结束：AGC %u -> %u，波动 span=%u\n",
@@ -698,6 +814,12 @@ static void nfc_refresh_worker_task(void *pvParameters)
     snprintf(s_status_msg, sizeof(s_status_msg),
              "正在触发高压电泳刷新 (D4 预充 %d ms)...", EPD_D4_POWER_MS);
     s_progress_percent = 85;
+    // D4 是"不可撤销"的分界线：一旦屏幕回了 9000，它就开始动电泳，此时再停止只能
+    // 把它停在半路（画面残缺）。所以停止请求必须在 D4 之前生效 —— 这是最后一个
+    // 能做到"干净停止"的位置。
+    if (s_refresh_abort_req) {
+        refresh_abort_exit("D4 之前");
+    }
     int d4_rc = epd_trigger_refresh(EPD_D4_POWER_MS, false);
     printf("[EPD D4] rc=%d (1=9000 confirmed, 2=accepted/pending DE, 3=unknown->DE decides, 0=rejected) AGC=%u\n",
            d4_rc, pn5180_get_agc());
@@ -776,6 +898,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 }
             }
             vTaskDelay(pdMS_TO_TICKS(200));
+            if (s_refresh_abort_req) {
+                refresh_abort_exit_post("D4 后探活");
+            }
         }
         printf("[Stage 5.1]   汇总：应答 %d 次 / 无应答 %d 次，首次失联 %d ms\n",
                f_alive, f_mute, f_first_mute_ms);
@@ -798,11 +923,15 @@ static void nfc_refresh_worker_task(void *pvParameters)
     {
         int steps = post_d4_carrier_ms / 1000;
         for (int i = 0; i < steps; i++) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            if (!refresh_wait_ms(1000)) {
+                refresh_abort_exit_post("D4 后保场（已提交刷新）");
+            }
             printf("[EPD D4] carrier %ds/%ds AGC=%u\n", i + 1, steps, pn5180_get_agc());
         }
         if (post_d4_carrier_ms % 1000) {
-            vTaskDelay(pdMS_TO_TICKS(post_d4_carrier_ms % 1000));
+            if (!refresh_wait_ms(post_d4_carrier_ms % 1000)) {
+                refresh_abort_exit_post("D4 后保场（已提交刷新）");
+            }
         }
     }
 
@@ -862,7 +991,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
             uint32_t quiet_target = elapsed + (uint32_t)EPD_D4_OK_POLL_MS;
             if (quiet_target > total_ms) quiet_target = total_ms;
             while (elapsed < quiet_target) {
-                vTaskDelay(pdMS_TO_TICKS(1000));
+                if (!refresh_wait_ms(1000)) {
+                    refresh_abort_exit_post("静默保场（已提交刷新）");
+                }
                 elapsed = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - t_start;
                 uint16_t a = pn5180_get_agc();
                 if (a > 0) {
@@ -945,7 +1076,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
         printf("\n[Stage 6] 第 %d/%d 轮：纯载波静默 %ds（不发任何帧，让屏幕自主完成刷新）...\n",
                round + 1, EPD_REFRESH_VERIFY_ROUNDS, quiet_s);
         for (int i = 0; i < quiet_s; i++) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            if (!refresh_wait_ms(1000)) {
+                refresh_abort_exit_post("静默保场（已提交刷新）");
+            }
             if ((i + 1) % 15 == 0 || i + 1 == quiet_s) {
                 printf("[Stage 6]   quiet %ds/%ds AGC=%u\n", i + 1, quiet_s, pn5180_get_agc());
             }
@@ -981,7 +1114,9 @@ static void nfc_refresh_worker_task(void *pvParameters)
                 de_none_cnt++;
                 printf("[Stage 6]   DE %d/3: no answer AGC=%u\n", k + 1, pn5180_get_agc());
             }
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            if (!refresh_wait_ms(1000)) {
+                refresh_abort_exit_post("DE 轮询间隔（已提交刷新）");
+            }
         }
     }
     }   // end else (d4_rc != 1)
@@ -1502,18 +1637,45 @@ static esp_err_t index_get_handler(httpd_req_t *req)
 // GET /api/status -> 轮询当前墨水屏刷新进度与状态
 static esp_err_t status_get_handler(httpd_req_t *req)
 {
-    char json_buf[256];
+    // 缓冲 320：s_status_msg 本身可到 127 字节，再加大括号里的五个字段，
+    // 256 已经贴着极限，加 aborted 后必须放宽，否则 snprintf 会静默截断 JSON。
+    char json_buf[320];
     snprintf(json_buf, sizeof(json_buf),
-             "{\"busy\":%s,\"percent\":%d,\"status\":\"%s\",\"done\":%s,\"error\":%s}",
+             "{\"busy\":%s,\"percent\":%d,\"status\":\"%s\",\"done\":%s,\"error\":%s,\"aborted\":%s}",
              s_refresh_busy ? "true" : "false",
              s_progress_percent,
              s_status_msg,
              s_refresh_done ? "true" : "false",
-             s_refresh_error ? "true" : "false");
+             s_refresh_error ? "true" : "false",
+             s_refresh_aborted ? "true" : "false");
 
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_sendstr(req, json_buf);
+    return ESP_OK;
+}
+
+// POST /api/refresh/abort -> 强制停止当前刷屏流程（用户点"强行停止"按钮）
+//
+// 这个 handler 只置一个标志就返回，绝不在这里等待任务退出：
+// httpd 是单任务，等 4.5 秒泄放会把整个页面（含状态轮询）一起卡死，
+// 前端反而看不到"已停止"。真正的收尾在 worker 里做。
+static esp_err_t refresh_abort_post_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    if (!s_refresh_busy) {
+        httpd_resp_sendstr(req,
+            "{\"ok\":false,\"msg\":\"当前没有正在进行的刷屏流程\"}");
+        return ESP_OK;
+    }
+
+    s_refresh_abort_req = true;
+    snprintf(s_status_msg, sizeof(s_status_msg),
+             "已收到停止请求（%d%%），正在中断并关场泄放...", s_progress_percent);
+    printf("\n[ABORT] HTTP 收到强制停止请求，当前进度 %d%%，已置中断标志。\n", s_progress_percent);
+    httpd_resp_sendstr(req, "{\"ok\":true,\"msg\":\"已请求停止\"}");
     return ESP_OK;
 }
 
@@ -1579,6 +1741,8 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
     s_refresh_busy = true;
     s_refresh_done = false;
     s_refresh_error = false;
+    s_refresh_abort_req = false;    // 新一轮开始，清掉上一轮可能残留的停止请求
+    s_refresh_aborted = false;
     s_progress_percent = 20;
     snprintf(s_status_msg, sizeof(s_status_msg), "已接收 %d 个分包 (RAM 内存直传)，准备刷屏...", pkt_count);
 
@@ -1628,6 +1792,8 @@ bool wifi_portal_start_ram_refresh(int total_len)
     s_refresh_busy = true;
     s_refresh_done = false;
     s_refresh_error = false;
+    s_refresh_abort_req = false;    // 新一轮开始，清掉上一轮可能残留的停止请求
+    s_refresh_aborted = false;
     s_progress_percent = 20;
     snprintf(s_status_msg, sizeof(s_status_msg), "已接收 %d 个分包 (RAM 内存直传)，准备刷屏...", pkt_count);
 
@@ -1648,6 +1814,8 @@ bool wifi_portal_trigger_ram_refresh(void)
     s_refresh_busy = true;
     s_refresh_done = false;
     s_refresh_error = false;
+    s_refresh_abort_req = false;
+    s_refresh_aborted = false;
     s_progress_percent = 20;
     snprintf(s_status_msg, sizeof(s_status_msg), "正在重新触发 RAM 图像刷新 (%d 分包)...", s_packet_count);
 
@@ -1718,7 +1886,7 @@ esp_err_t wifi_portal_start(void)
 
     // 4. 启动 HTTP 嵌入式 Web 工作台服务
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
-    http_cfg.max_uri_handlers = 12;      // 现有 4 个 + Wi-Fi 配网 4 个，留余量
+    http_cfg.max_uri_handlers = 14;      // 现有 5 个（含 /api/refresh/abort）+ Wi-Fi 配网 4 个，留余量
     http_cfg.stack_size = 8192;
     http_cfg.lru_purge_enable = true;
 
@@ -1754,6 +1922,15 @@ esp_err_t wifi_portal_start(void)
             .user_ctx = NULL
         };
         httpd_register_uri_handler(s_http_server, &upload_uri);
+
+        // 前端"强行停止"按钮：只置标志，实际中断由刷屏任务自己完成
+        httpd_uri_t refresh_abort_uri = {
+            .uri = "/api/refresh/abort",
+            .method = HTTP_POST,
+            .handler = refresh_abort_post_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_http_server, &refresh_abort_uri);
 
         // 设置页：Wi-Fi 配网三件套 + 忘记网络
         httpd_uri_t wifi_scan_uri = {

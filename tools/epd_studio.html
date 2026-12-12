@@ -167,6 +167,16 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
 .progress-bar-bg::after{content:"";position:absolute;inset:0;background:repeating-linear-gradient(90deg,transparent 0 calc(100%/6 - 2px),var(--panel) calc(100%/6 - 2px) calc(100%/6));pointer-events:none;z-index:2}
 .progress-bar-fill{position:relative;width:0;height:100%;background:var(--primary);transition:width .3s ease;overflow:hidden;border-radius:99px}
 .progress-bar-fill::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.6),transparent);transform:translateX(-100%);animation:sheen 1.8s linear infinite}
+/* 进度条 + 强行停止：按钮固定在进度条右侧，只在刷屏过程中出现 */
+.prog-row{display:flex;align-items:center;gap:8px}
+.prog-row .progress-bar-bg{flex:1;margin-top:0}
+.prog-stop{flex:none;height:22px;padding:0 11px;border-radius:99px;cursor:pointer;
+  font:650 11px/1 inherit;letter-spacing:.2px;color:var(--red);
+  background:color-mix(in srgb,var(--red) 10%,transparent);
+  border:1px solid color-mix(in srgb,var(--red) 42%,transparent);
+  transition:background .15s,border-color .15s,opacity .15s}
+.prog-stop:hover:not(:disabled){background:color-mix(in srgb,var(--red) 20%,transparent);border-color:color-mix(in srgb,var(--red) 65%,transparent)}
+.prog-stop:disabled{opacity:.55;cursor:default}
 @keyframes sheen{to{transform:translateX(100%)}}
 .progress-warn{margin-top:9px;padding:9px 11px;border-radius:10px;font-size:11.5px;line-height:1.65;color:var(--text-main);background:color-mix(in srgb,var(--gold) 15%,transparent);border:1px solid color-mix(in srgb,var(--gold) 58%,transparent)}
 
@@ -443,7 +453,11 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
     <div class="dock-act">
       <div class="progress-panel" id="progress_panel">
         <div class="progress-text"><span id="prog_status">就绪: 等待图片上传</span><span id="prog_percent">0%</span></div>
-        <div class="progress-bar-bg"><div class="progress-bar-fill" id="prog_fill"></div></div>
+        <div class="prog-row">
+          <div class="progress-bar-bg"><div class="progress-bar-fill" id="prog_fill"></div></div>
+          <button type="button" class="prog-stop" id="prog_stop" onclick="abortRefresh()"
+                  style="display:none" title="立刻中断本次刷屏并关场泄放，可马上重试">强行停止</button>
+        </div>
         <div class="progress-warn" id="prog_warn" style="display:none"></div>
       </div>
       <button class="btn-primary" id="btn_upload" onclick="startUploadAndRefresh()">
@@ -518,6 +532,8 @@ let g_flip = 1;    // 1 or -1
 const MAX_PIXELS = 552 * 768;
 let g_quantized_codes = new Uint8Array(MAX_PIXELS); // 2-bit color code (0..3)
 let g_is_refreshing = false;
+let g_upload_xhr = null;        // 当前上传用的 XHR，便于"强行停止"时本机先掐断数据流
+let g_stop_requested = false;   // 本次是否已请求停止（用于压掉 abort 后误触发的降级上传）
 let g_raf_id = 0;
 
 // 预分配离屏画布与浮点色彩工作缓冲区 (零 GC 内存抖动)
@@ -1761,6 +1777,8 @@ function startUploadAndRefresh() {
   if (warnReset) { warnReset.style.display = 'none'; warnReset.textContent = ''; }
   progStatus.textContent = `本地图像引擎处理中 (${g_panel_type} 屏物理映射 + LZO1X压缩)...`;
   g_is_refreshing = true;
+  g_stop_requested = false;
+  setStopVisible(true);   // 与"本地计算"同时出现：逐字节回环校验那 12ms 不至于让按钮闪一下
 
   setTimeout(() => {
     try {
@@ -1806,6 +1824,7 @@ function startUploadAndRefresh() {
 
       // 4. 直接通过 POST /upload_photo 下发至 ESP32 (Flash 0内存流式固化)
       const xhr = new XMLHttpRequest();
+      g_upload_xhr = xhr;
       xhr.open('POST', '/upload_photo', true);
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.timeout = 60000;
@@ -1827,6 +1846,7 @@ function startUploadAndRefresh() {
               progStatus.textContent = '[错误] ' + (res.msg || '设备拒绝');
               progFill.style.background = '#e53e3e';
               g_is_refreshing = false;
+              setStopVisible(false);
               return;
             }
           } catch(e) {}
@@ -1841,10 +1861,24 @@ function startUploadAndRefresh() {
           progStatus.textContent = '设备响应错误 (HTTP ' + xhr.status + ')';
           progFill.style.background = '#e53e3e';
           g_is_refreshing = false;
+          setStopVisible(false);
         }
       };
 
+      // abortRefresh() 掐断上传时触发 onabort（不是 onerror），必须单独接住：
+      // 否则会落到 onerror 里去走降级上传，用户明明点了"停止"却又传一遍。
+      xhr.onabort = () => {
+        g_is_refreshing = false;
+        setStopVisible(false);
+        progStatus.textContent = '已在本机取消上传。';
+      };
+
       xhr.onerror = () => {
+        if (g_stop_requested) {     // 停止引发的失败不降级重传
+          g_is_refreshing = false;
+          setStopVisible(false);
+          return;
+        }
         fallbackUploadViaPython();
       };
 
@@ -1854,6 +1888,7 @@ function startUploadAndRefresh() {
       console.error(err);
       alert("本地处理出错: " + err.message);
       g_is_refreshing = false;
+      setStopVisible(false);
     }
   }, 30);
 }
@@ -1879,12 +1914,65 @@ function fallbackUploadViaPython() {
       } else {
         progStatus.textContent = '上传失败';
         g_is_refreshing = false;
+        setStopVisible(false);
       }
     } catch (e) {
       progStatus.textContent = '网络连接失败，请检查 Wi-Fi 连接';
       g_is_refreshing = false;
+      setStopVisible(false);
     }
   }, 'image/png');
+}
+
+/* ---------------- 强行停止 ----------------
+ * 目标：看到"只闪一下 / 明显刷错"时不干等 34 秒保场 + 4.5 秒泄放。
+ *
+ * 前端能做两件事，缺一不可：
+ *   1) 本机掐断还在传输的 XHR —— 105KB 在慢链路上要一两秒，先掐掉省得白传
+ *   2) 让板子自己中断 —— 板子上的刷屏任务是独立任务，前端不轮询它也照样跑完，
+ *      只有 /api/refresh/abort 能真正让它停（固件在等待点每 100ms 检查一次）
+ *
+ * 停止的实际延迟：传图阶段 <0.5s；若正卡在一次 D4 的 S(WTX) 阻塞收发里，
+ * 最坏约 7.5s（该调用无法半途打断）；随后还有约 4.5s 关场泄放才算彻底结束。
+ */
+function setStopVisible(on) {
+  const b = document.getElementById('prog_stop');
+  if (!b) return;
+  b.style.display = on ? 'inline-flex' : 'none';
+  if (!on) { b.disabled = false; b.textContent = '强行停止'; }
+}
+
+async function abortRefresh() {
+  const btn = document.getElementById('prog_stop');
+  const st  = document.getElementById('prog_status');
+  if (!btn || btn.disabled) return;
+
+  btn.disabled = true;
+  btn.textContent = '停止中…';
+  g_stop_requested = true;
+
+  // 1) 上传还没发完就先掐断，避免"已停止"之后又冒出一整包数据
+  try {
+    if (g_upload_xhr && g_upload_xhr.readyState !== 4) g_upload_xhr.abort();
+  } catch (e) { /* 已结束就忽略 */ }
+
+  // 2) 通知板子中断刷屏流程
+  try {
+    const res = await fetch('/api/refresh/abort', { method: 'POST' });
+    const d   = await res.json().catch(() => ({}));
+    if (!d.ok) {
+      // 设备说没有在刷：可能刚好刷完，让轮询去收尾
+      st.textContent = '停止未生效：' + (d.msg || '设备当前没有刷屏任务');
+      btn.disabled = false;
+      btn.textContent = '强行停止';
+      return;
+    }
+    st.textContent = '已发出停止请求，正在关场泄放高压（约 4~5 秒后可重试）...';
+  } catch (e) {
+    st.textContent = '停止请求发送失败（网络断开）：' + (e.message || e);
+    btn.disabled = false;
+    btn.textContent = '重试停止';
+  }
 }
 
 function pollRefreshProgress() {
@@ -1904,6 +1992,7 @@ function pollRefreshProgress() {
         if (data.error) {
           clearInterval(timer);
           g_is_refreshing = false;
+          setStopVisible(false);
           progFill.style.background = '#e53e3e';
           // data.error 是布尔值，真正的原因在 data.status 里（固件已写入具体失败原因）
           progStatus.textContent = '[错误] ' + (data.status || '刷屏出错，请查看串口日志');
@@ -1913,14 +2002,25 @@ function pollRefreshProgress() {
         if (data.done) {
           clearInterval(timer);
           g_is_refreshing = false;
+          setStopVisible(false);
           // 【不要硬编码成功文案】固件会用 data.status 如实区分两种结局：
           //   "DE 忙→空闲已确认"  -> 真的刷完了
           //   "DE 未确认忙→空闲"  -> 流程跑完但屏幕没报刷新，必须目视确认
+          //   "已强制停止"        -> 用户主动中断，既不算成功也不算失败
           // 之前这里无条件覆盖成"刷新大功告成"，把关键信息抹掉了。
           const finalStatus = data.status || '刷新流程结束';
-          const unconfirmed = finalStatus.indexOf('未确认') >= 0;
-          progFill.style.background = unconfirmed ? '#f59e0b' : '#10b981';
+          if (data.aborted) {
+            progFill.style.background = '#7b7e88';       // 中性灰：这是主动停止，不是故障
+          } else if (finalStatus.indexOf('未确认') >= 0) {
+            progFill.style.background = '#f59e0b';
+          } else {
+            progFill.style.background = '#10b981';
+          }
           progStatus.textContent = finalStatus;
+        } else if (data.aborted) {
+          // 停止请求已受理、正在关场泄放：继续轮询等 done，按钮已经没意义
+          const b = document.getElementById('prog_stop');
+          if (b) { b.disabled = true; b.textContent = '停止中…'; }
         }
       }
     } catch (e) {
