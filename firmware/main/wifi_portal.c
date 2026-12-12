@@ -391,6 +391,13 @@ static void refresh_abort_exit_impl(const char *where, bool post_d4)
     s_refresh_abort_req = false;
     printf("[ABORT] 收尾完成，状态机已复位，可以立刻重新刷。\n");
     vTaskDelete(NULL);
+    // 【2026-12-12 23:5x CI 报错修正】FreeRTOS 的 vTaskDelete() 没有 noreturn 属性，
+    // 所以 GCC 认为这个函数可能走到结尾正常返回，与声明的 noreturn 冲突：
+    //   error: 'noreturn' function does return [-Werror]
+    // 留一个不可达的永久阻塞，既满足 noreturn 语义，也不会真的执行到。
+    for (;;) {
+        vTaskDelay(portMAX_DELAY);
+    }
 }
 
 // 调用点用两个名字区分，避免"该发 DE 还是该直接关场"这件事在 14 处调用里靠记忆判断
