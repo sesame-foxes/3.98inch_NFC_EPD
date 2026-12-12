@@ -83,12 +83,30 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:18px;heigh
 input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:#fff;border:0;box-shadow:0 0 0 1px rgba(16,19,23,.18),0 2px 6px rgba(16,19,23,.3)}
 
 /* Dock */
-.dock-tabs{flex:none;display:grid;grid-template-columns:repeat(3,1fr);gap:2px;margin:12px 14px 2px;padding:3px;border-radius:99px;background:var(--sunk)}
+.dock-tabs{flex:none;display:grid;grid-template-columns:repeat(4,1fr);gap:2px;margin:12px 14px 2px;padding:3px;border-radius:99px;background:var(--sunk)}
 .dtab{border:0;background:transparent;padding:8px 2px;border-radius:99px;font-size:12.5px;font-weight:500;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .2s,color .2s}
 .dtab.on{background:var(--card-bg);color:var(--text-main);font-weight:650;box-shadow:0 1px 3px rgba(16,19,23,.15)}
 .dock-body{flex:1;min-height:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:14px;overscroll-behavior:contain;scrollbar-width:thin}
 .sec{display:none}
-.dock[data-t="0"] .sec[data-p="0"],.dock[data-t="1"] .sec[data-p="1"],.dock[data-t="2"] .sec[data-p="2"]{display:flex;flex-direction:column;gap:12px}
+.dock[data-t="0"] .sec[data-p="0"],.dock[data-t="1"] .sec[data-p="1"],.dock[data-t="2"] .sec[data-p="2"],.dock[data-t="3"] .sec[data-p="3"]{display:flex;flex-direction:column;gap:12px}
+
+/* Wi-Fi 设置面板 */
+.wifi-input{width:100%;padding:11px 13px;border-radius:12px;border:1px solid var(--border);background:var(--sunk);font-size:13px;outline:none;transition:border-color .15s}
+.wifi-input:focus{border-color:var(--primary)}
+.wifi-input+.wifi-input{margin-top:8px}
+.wifi-list{margin-top:10px;display:flex;flex-direction:column;gap:6px;max-height:242px;overflow-y:auto;overscroll-behavior:contain}
+.wifi-item{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:var(--sunk);border:1px solid transparent;text-align:left;font-size:13px;transition:border-color .15s,background .15s}
+.wifi-item:hover,.wifi-item:focus-visible{border-color:var(--primary)}
+.wifi-item .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.wifi-item .s{font-size:11px;color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.wifi-ipbox{padding:14px;border-radius:14px;background:var(--sunk);text-align:center}
+.wifi-ipbox .lb{font-size:11.5px;color:var(--text-muted)}
+.wifi-ipbox .ip{font-size:20px;font-weight:650;margin-top:6px;letter-spacing:.4px;word-break:break-all}
+.wifi-ipbox .hint{font-size:11.5px;color:var(--text-muted);margin-top:6px;line-height:1.5}
+.wifi-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--text-muted);margin-top:12px}
+.wifi-tip{font-size:11.5px;color:var(--text-muted);line-height:1.6;margin-top:10px}
+.state-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--text-muted);margin-right:5px;vertical-align:1px}
+.state-dot.on{background:#2ea043}.state-dot.bad{background:#d9534f}.state-dot.wait{background:var(--gold)}
 .card{background:var(--card-bg);border-radius:var(--r);padding:16px;box-shadow:var(--shadow);border:1px solid var(--border)}
 .card-title{font-size:12px;font-weight:600;letter-spacing:.6px;color:var(--text-muted);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:8px}
 .card-title small{font-weight:500;font-size:11.5px;letter-spacing:0;color:var(--text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:60%}
@@ -270,6 +288,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
       <button type="button" class="dtab on" onclick="setDockTab(0)">换图导出</button>
       <button type="button" class="dtab" onclick="setDockTab(1)">构图调色</button>
       <button type="button" class="dtab" onclick="setDockTab(2)">显色算法</button>
+      <button type="button" class="dtab" onclick="setDockTab(3)">设置</button>
     </nav>
 
     <div class="dock-body">
@@ -378,6 +397,45 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
             <div class="stat-box"><div class="stat-label"><span class="stat-dot" style="background:var(--gold)"></span>黄</div><div class="stat-val" id="stat_yellow">0%</div></div>
             <div class="stat-box"><div class="stat-label"><span class="stat-dot" style="background:var(--red)"></span>红</div><div class="stat-val" id="stat_red">0%</div></div>
           </div>
+        </div>
+      </section>
+
+      <!-- 设置 · Wi-Fi 配网 (Tab 3) -->
+      <section class="sec" data-p="3">
+        <div class="card">
+          <div class="card-title">设备网络<small id="net_state"><span class="state-dot"></span>检测中</small></div>
+          <div class="wifi-ipbox">
+            <div class="lb">局域网地址（连上路由器后）</div>
+            <div class="ip mono" id="wifi_ip">--</div>
+            <div class="hint" id="wifi_ip_hint">手机 / 电脑接到同一个 Wi-Fi 后，用这个地址打开本页</div>
+          </div>
+          <button type="button" class="btn-secondary" style="width:100%;margin-top:10px" onclick="wifiCopyIp()">复制地址</button>
+          <div class="wifi-row">
+            <span>板子热点 <b class="mono">EPD-3.98-NFC</b></span>
+            <span id="wifi_rssi">--</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">扫描<small>约 2 秒返回</small></div>
+          <button type="button" class="btn-secondary" style="width:100%" id="btn_scan" onclick="wifiScan()">扫描周围的 Wi-Fi</button>
+          <div class="wifi-list" id="wifi_list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">手动连接<small>隐藏网络只能这样连</small></div>
+          <input class="wifi-input" id="wifi_ssid" type="text" placeholder="Wi-Fi 名称 (SSID)" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="32">
+          <input class="wifi-input" id="wifi_pass" type="password" placeholder="密码（开放网络留空）" autocomplete="off" maxlength="63">
+          <button type="button" class="btn-primary" id="btn_connect" style="margin-top:10px" onclick="wifiConnectManual()">
+            <div class="btn-primary-content"><span>连接</span></div>
+          </button>
+          <div class="wifi-tip" id="wifi_tip">连接约需 5~15 秒。成功后本页会显示设备 IP——但手机/电脑此刻还连着板子热点，要切到同一个路由器才能打开那个地址。</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">已保存的网络<small>重启后自动连</small></div>
+          <div class="wifi-row" style="margin-top:0"><span class="mono" id="wifi_saved">--</span></div>
+          <button type="button" class="btn-secondary" style="width:100%;margin-top:10px" onclick="wifiForget()">忘记网络</button>
         </div>
       </section>
     </div>
@@ -1618,6 +1676,67 @@ function exportPreviewPng() {
   a.click();
 }
 
+// 「导出 .bin / .h」原来只有按钮没有实现（点了会 ReferenceError），
+// 这里补上：产出与一键刷入完全同一份 2bpp 点阵（映射后的原始字节，
+// 不做 LZO 压缩），方便离线核对或用别的工具直接烧。
+function buildPackedMatrixBytes() {
+  if (!g_source_img) {
+    alert("请先导入图片！");
+    return null;
+  }
+  if (!g_quantized_codes) {
+    alert("图像还在处理，请稍等片刻再导出。");
+    return null;
+  }
+  const finalCodes = mapCanvasToPhysicalCodes(g_quantized_codes, g_screen_rot, g_W, g_H);
+  return packCodes(finalCodes);
+}
+
+function exportBinFile() {
+  const packed = buildPackedMatrixBytes();
+  if (!packed) return;
+  const blob = new Blob([packed], {type: 'application/octet-stream'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.download = `epd_matrix_${g_W}x${g_H}_${g_panel_type}.bin`;
+  a.href = url;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportCHeader() {
+  const packed = buildPackedMatrixBytes();
+  if (!packed) return;
+
+  const lines = [];
+  for (let i = 0; i < packed.length; i += 16) {
+    const row = Array.from(packed.subarray(i, i + 16))
+      .map(b => '0x' + b.toString(16).padStart(2, '0'))
+      .join(', ');
+    lines.push('    ' + row + ',');
+  }
+
+  const text = [
+    '#pragma once',
+    '#include <stdint.h>',
+    '',
+    `// 由 epd_studio 生成：${g_W}x${g_H} 2bpp，屏型 ${g_panel_type}，旋转 ${g_screen_rot}`,
+    `// 共 ${packed.length} 字节（已做物理列映射，未做 LZO 压缩）`,
+    `static const uint8_t epd_matrix_${g_W}x${g_H}[] = {`,
+    lines.join('\n'),
+    '};',
+    ''
+  ].join('\n');
+
+  const blob = new Blob([text], {type: 'text/plain;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.download = `epd_matrix_${g_W}x${g_H}_${g_panel_type}.h`;
+  a.href = url;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 /* ---------------- 客户端直接下发与刷屏 ---------------- */
 function startUploadAndRefresh() {
   if (!g_source_img) {
@@ -1824,10 +1943,219 @@ function setMode(m){document.body.dataset.mode=m;}
 function toggleEdit(){setMode(document.body.dataset.mode==='edit'?'view':'edit');}
 (function(){const st=document.querySelector('.stage'),dk=document.getElementById('dock');st.addEventListener('click',()=>setMode('view'));dk.addEventListener('click',e=>{if(!e.target.closest('.dock-act,.grip'))setMode('edit');});})();
 /* ---- UI helpers: mobile dock tabs + capsule meter ---- */
-function setDockTab(i){const d=document.getElementById('dock');d.dataset.t=i;d.querySelectorAll('.dtab').forEach((b,k)=>b.classList.toggle('on',k===i));}
+function setDockTab(i){const d=document.getElementById('dock');d.dataset.t=i;d.querySelectorAll('.dtab').forEach((b,k)=>b.classList.toggle('on',k===i));if(i===3)wifiRefreshStatus();}
 (function(){const ids=['black','white','yellow','red'],bar=document.getElementById('meter');
 const upd=()=>ids.forEach((k,i)=>{bar.children[i].style.flexGrow=parseFloat(document.getElementById('stat_'+k).textContent)||0;});
 const mo=new MutationObserver(upd);ids.forEach(k=>mo.observe(document.getElementById('stat_'+k),{childList:true,characterData:true,subtree:true}));upd();})();
+
+/* ==========================================================================
+ *  Wi-Fi 设置（设置页）
+ *  - 页面也可能脱离板子单独打开（file:// 或本地 web 服务），那时所有
+ *    /api/wifi/* 都会失败，统一兜住并降级成"不可用"，不弹红字报错。
+ *  - 连接是异步的：后端只下发配置就返回，这里轮询状态直到 connected/failed。
+ * ========================================================================== */
+const WIFI_POLL_MS = 800;
+const WIFI_POLL_MAX = 26;      // 约 20 秒
+
+function wifiEsc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
+  ));
+}
+
+async function wifiFetchJson(url, opts){
+  const r = await fetch(url, Object.assign({cache:'no-store'}, opts || {}));
+  if(!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+async function wifiRefreshStatus(){
+  const st = document.getElementById('net_state');
+  const ipEl = document.getElementById('wifi_ip');
+  const hintEl = document.getElementById('wifi_ip_hint');
+  const rssiEl = document.getElementById('wifi_rssi');
+  const savedEl = document.getElementById('wifi_saved');
+  if(!st) return null;
+
+  let d = null;
+  try { d = await wifiFetchJson('/api/wifi/status'); } catch(e) { d = null; }
+
+  if(!d){
+    st.innerHTML = '<span class="state-dot"></span>未连接设备';
+    ipEl.textContent = '--';
+    hintEl.textContent = '当前不是通过设备页面打开的，Wi-Fi 设置不可用。';
+    rssiEl.textContent = '--';
+    savedEl.textContent = '--';
+    return null;
+  }
+
+  if(d.state === 'connected'){
+    st.innerHTML = '<span class="state-dot on"></span>已连接 ' + wifiEsc(d.ssid);
+    ipEl.textContent = d.ip || '--';
+    hintEl.textContent = '用这个地址可从同一个 Wi-Fi 下的任意手机/电脑打开本页';
+    rssiEl.textContent = d.rssi ? ('信号 ' + d.rssi + ' dBm') : '信号 --';
+  }else if(d.state === 'connecting'){
+    st.innerHTML = '<span class="state-dot wait"></span>连接中…';
+    ipEl.textContent = '--';
+    hintEl.textContent = '正在等路由器分配地址，请稍候';
+    rssiEl.textContent = '--';
+  }else if(d.state === 'failed'){
+    st.innerHTML = '<span class="state-dot bad"></span>连接失败';
+    ipEl.textContent = '--';
+    hintEl.textContent = d.reason_text || '连接中断，请检查密码或信号';
+    rssiEl.textContent = '--';
+  }else{
+    st.innerHTML = '<span class="state-dot"></span>未连接路由器';
+    ipEl.textContent = '--';
+    hintEl.textContent = '连上 Wi-Fi 后会在这里显示设备 IP';
+    rssiEl.textContent = '--';
+  }
+
+  savedEl.textContent = d.saved_ssid ? d.saved_ssid : '（无）';
+  return d;
+}
+
+async function wifiScan(){
+  const btn = document.getElementById('btn_scan');
+  const list = document.getElementById('wifi_list');
+  if(!btn || btn.disabled) return;
+
+  btn.disabled = true;
+  btn.textContent = '扫描中…（约 2 秒）';
+  list.innerHTML = '';
+
+  try{
+    const d = await wifiFetchJson('/api/wifi/scan');
+    if(!d.ok) throw new Error(d.error || '扫描失败');
+    // 隐藏网络没有 SSID，扫出来也没法连，直接滤掉
+    const aps = (d.aps || []).filter(a => a.ssid).sort((a, b) => b.rssi - a.rssi);
+
+    if(!aps.length){
+      list.innerHTML = '<div class="wifi-tip">没扫到任何 Wi-Fi。靠近路由器再试，或用下面的手动输入。</div>';
+    }else{
+      aps.forEach(a => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'wifi-item';
+
+        const n = document.createElement('span');
+        n.className = 'n';
+        n.textContent = a.ssid;                       // textContent 防 SSID 注入
+
+        const s = document.createElement('span');
+        s.className = 's';
+        s.textContent = a.rssi + ' dBm · ' + (a.secure ? '加密' : '开放');
+
+        b.appendChild(n);
+        b.appendChild(s);
+        // 点一下只填入名称，不直接连——避免误触把设备切到别的网络
+        b.onclick = () => {
+          document.getElementById('wifi_ssid').value = a.ssid;
+          const p = document.getElementById('wifi_pass');
+          p.value = '';
+          (a.secure ? p : document.getElementById('btn_connect')).focus();
+        };
+        list.appendChild(b);
+      });
+    }
+  }catch(e){
+    list.innerHTML = '<div class="wifi-tip">扫描失败：' + wifiEsc(e.message || e) + '</div>';
+  }finally{
+    btn.disabled = false;
+    btn.textContent = '扫描周围的 Wi-Fi';
+  }
+}
+
+async function wifiConnect(ssid, pass){
+  const tip = document.getElementById('wifi_tip');
+  const btn = document.getElementById('btn_connect');
+
+  if(!ssid){ tip.textContent = 'SSID 不能为空。'; return; }
+
+  btn.disabled = true;
+  tip.textContent = '正在连接「' + ssid + '」…（最多等 20 秒）';
+
+  try{
+    await wifiFetchJson('/api/wifi/connect', {
+      method : 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body   : new URLSearchParams({ssid: ssid, password: pass || ''}).toString()
+    });
+
+    let d = null, waited = 0;
+    while(waited < WIFI_POLL_MAX){
+      await new Promise(r => setTimeout(r, WIFI_POLL_MS));
+      waited++;
+      d = await wifiRefreshStatus();
+      if(d && (d.state === 'connected' || d.state === 'failed')) break;
+    }
+
+    if(d && d.state === 'connected'){
+      tip.innerHTML = '已连上，设备地址 <b class="mono">http://' + wifiEsc(d.ip) + '/</b>。'
+                    + '手机/电脑切到同一个 Wi-Fi 后直接打开这个地址即可。';
+    }else if(d && d.state === 'failed'){
+      tip.textContent = '连接失败：' + (d.reason_text || '未知原因')
+                      + '。检查密码，或让板子离路由器近一些再试。';
+    }else{
+      tip.textContent = '等待超时，设备仍未连上。热点 192.168.4.1 依然可用，可以重试。';
+    }
+  }catch(e){
+    tip.textContent = '请求失败：' + (e.message || e);
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+function wifiConnectManual(){
+  wifiConnect(
+    document.getElementById('wifi_ssid').value.trim(),
+    document.getElementById('wifi_pass').value
+  );
+}
+
+async function wifiForget(){
+  const tip = document.getElementById('wifi_tip');
+  try{
+    await wifiFetchJson('/api/wifi/forget', {method:'POST'});
+    tip.textContent = '已清除保存的网络，重启后不会再自动连。热点 192.168.4.1 不受影响。';
+    await wifiRefreshStatus();
+  }catch(e){
+    tip.textContent = '操作失败：' + (e.message || e);
+  }
+}
+
+// 设备页面走的是 http://192.168.x.x，不是安全上下文，navigator.clipboard 不可用，
+// 必须退回 textarea + execCommand
+function wifiCopyText(text){
+  if(navigator.clipboard && window.isSecureContext){
+    return navigator.clipboard.writeText(text);
+  }
+  return new Promise((resolve, reject) => {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch(e) { ok = false; }
+    document.body.removeChild(ta);
+    ok ? resolve() : reject(new Error('浏览器不允许自动复制'));
+  });
+}
+
+async function wifiCopyIp(){
+  const tip = document.getElementById('wifi_tip');
+  const ip = document.getElementById('wifi_ip').textContent.trim();
+  if(!ip || ip === '--'){ tip.textContent = '还没有设备 IP，先连上 Wi-Fi。'; return; }
+  const url = 'http://' + ip + '/';
+  try{
+    await wifiCopyText(url);
+    tip.textContent = '已复制：' + url;
+  }catch(e){
+    tip.textContent = '复制失败，请手动记下：' + url;
+  }
+}
 </script>
 </body>
 </html>

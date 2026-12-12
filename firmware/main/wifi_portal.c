@@ -9,10 +9,12 @@
 #include "esp_system.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
+#include "esp_netif.h"      // esp_ip4addr_ntoa / esp_netif_create_default_wifi_sta
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -1065,6 +1067,418 @@ static void nfc_refresh_worker_task(void *pvParameters)
     vTaskDelete(NULL);
 }
 
+/* ================== STA 联网（连接外部路由器） ==================
+ *
+ * 【2026-12-12】新增：设置页可以让板子连家里的 Wi-Fi，连上后打印/显示
+ * 局域网 IP，手机电脑接到同一个路由器就能直接访问，不必再切到板子热点。
+ *
+ * 设计取舍：
+ *  1) 保留 AP，模式改 WIFI_MODE_APSTA。板子同时开热点和连路由器：
+ *     配网密码输错、路由器没开、或者连到别的网络找不到设备时，
+ *     192.168.4.1 依然是能救回来的入口。纯 STA 一旦失败就只能重烧固件。
+ *     代价是单射频分时复用——扫描时 AP 会断流 1~2 秒，连上后 AP 信道
+ *     会跟随路由器信道切换一次。
+ *  2) 凭据存 NVS（namespace wifi_cfg），开机自动连；失败自动重试 3 次。
+ *  3) 连接必须异步：POST /api/wifi/connect 只下发配置就返回，前端轮询
+ *     /api/wifi/status 取结果。httpd 默认单任务，handler 里等 DHCP 会把
+ *     整个页面卡死十几秒（而且轮询请求本身也会排在后面）。
+ *  4) POST 用 application/x-www-form-urlencoded，不用 JSON。IDF 6.x 的
+ *     cJSON 不一定在默认依赖里，为两个字段引一个 JSON 库不划算；
+ *     表单解析二十行就能写完，也没有 JSON 转义的坑。
+ */
+
+#define WIFI_CFG_NVS_NS       "wifi_cfg"
+#define WIFI_CFG_KEY_SSID     "ssid"
+#define WIFI_CFG_KEY_PASS     "pass"
+#define WIFI_STA_MAX_RETRY    3
+#define WIFI_SCAN_MAX_AP      24
+
+typedef enum {
+    WIFI_STA_IDLE = 0,        // 从未配置过
+    WIFI_STA_CONNECTING,
+    WIFI_STA_CONNECTED,
+    WIFI_STA_FAILED,
+} wifi_sta_state_t;
+
+static struct {
+    wifi_sta_state_t state;
+    char ssid[33];
+    char ip[16];
+    int  rssi;
+    int  reason;              // 最近一次断开原因码
+    int  retry_left;
+} s_sta = { .state = WIFI_STA_IDLE };
+
+static esp_netif_t *s_sta_netif = NULL;
+
+static const char *sta_state_str(void)
+{
+    switch (s_sta.state) {
+    case WIFI_STA_CONNECTING: return "connecting";
+    case WIFI_STA_CONNECTED:  return "connected";
+    case WIFI_STA_FAILED:     return "failed";
+    default:                  return "idle";
+    }
+}
+
+// 把 802.11 原因码翻成人话，前端直接显示，省得用户对着 15 / 201 猜
+static const char *sta_reason_str(int reason)
+{
+    switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND:             return "找不到这个 Wi-Fi（超出范围或名称有误）";
+    case WIFI_REASON_AUTH_FAIL:               return "密码错误或加密方式不支持";
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:  return "密码错误（四次握手超时）";
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:       return "握手超时：信号太弱或密码错误";
+    case WIFI_REASON_ASSOC_FAIL:              return "路由器拒绝关联";
+    case WIFI_REASON_BEACON_TIMEOUT:          return "信号丢失";
+    default:                                  return "连接中断";
+    }
+}
+
+/* ---- NVS 读写 ---- */
+
+static bool sta_load_cred(char *ssid, size_t ssid_sz, char *pass, size_t pass_sz)
+{
+    nvs_handle_t h;
+    if (nvs_open(WIFI_CFG_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+
+    size_t len = ssid_sz;
+    bool ok = (nvs_get_str(h, WIFI_CFG_KEY_SSID, ssid, &len) == ESP_OK) && ssid[0];
+
+    len = pass_sz;
+    if (nvs_get_str(h, WIFI_CFG_KEY_PASS, pass, &len) != ESP_OK) pass[0] = '\0';
+
+    nvs_close(h);
+    return ok;
+}
+
+static esp_err_t sta_save_cred(const char *ssid, const char *pass)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(WIFI_CFG_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+
+    err = nvs_set_str(h, WIFI_CFG_KEY_SSID, ssid);
+    if (err == ESP_OK) err = nvs_set_str(h, WIFI_CFG_KEY_PASS, pass);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+static void sta_clear_cred(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(WIFI_CFG_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_all(h);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+/* ---- 事件回调（运行在 event task，禁止阻塞调用） ---- */
+
+static void sta_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT) {
+        if (id == WIFI_EVENT_STA_START) {
+            printf("[WIFI] STA 接口已启动（AP 仍在 %s）\n", WIFI_PORTAL_IP);
+        } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+            const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
+            s_sta.reason = d ? d->reason : -1;
+            s_sta.ip[0] = '\0';
+            s_sta.rssi = 0;
+
+            if (s_sta.retry_left > 0) {
+                s_sta.retry_left--;
+                s_sta.state = WIFI_STA_CONNECTING;
+                printf("[WIFI] STA 断开 (reason=%d)，重试中，剩余 %d 次\n",
+                       s_sta.reason, s_sta.retry_left);
+                esp_wifi_connect();
+            } else {
+                s_sta.state = WIFI_STA_FAILED;
+                printf("[WIFI] STA 连接失败 (reason=%d)：%s\n",
+                       s_sta.reason, sta_reason_str(s_sta.reason));
+            }
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *e = (const ip_event_got_ip_t *)data;
+        esp_ip4addr_ntoa(&e->ip_info.ip, s_sta.ip, sizeof(s_sta.ip));
+        s_sta.state = WIFI_STA_CONNECTED;
+        s_sta.reason = 0;
+        s_sta.retry_left = WIFI_STA_MAX_RETRY;
+
+        printf("\n==========================================================\n");
+        printf("  [WIFI] 已连接 %s\n", s_sta.ssid);
+        printf("  [WIFI] 局域网访问地址: http://%s/\n", s_sta.ip);
+        printf("         手机/电脑连同一个路由器即可打开上面的地址\n");
+        printf("==========================================================\n\n");
+    }
+}
+
+// 下发凭据并立即发起连接（非阻塞：esp_wifi_connect 会立刻返回）
+static void sta_apply_cred(const char *ssid, const char *pass)
+{
+    wifi_config_t wc;
+    memset(&wc, 0, sizeof(wc));
+    // SSID 最长 32 字节，正好填满 wifi_config_t 的 ssid[32]，不能用
+    // strncpy(..., sizeof-1) —— 那样 32 字节的 SSID 会被吃掉最后一个字符。
+    // 结构体已整体清零，未填部分天然是 '\0'。
+    size_t slen = strnlen(ssid, sizeof(wc.sta.ssid));
+    memcpy(wc.sta.ssid, ssid, slen);
+    size_t plen = strnlen(pass, sizeof(wc.sta.password) - 1);
+    memcpy(wc.sta.password, pass, plen);
+    // 开放网络与 WPA2/WPA3 都接受；密码为空即开放网络
+    wc.sta.threshold.authmode = WIFI_AUTH_OPEN;
+
+    strncpy(s_sta.ssid, ssid, sizeof(s_sta.ssid) - 1);
+    s_sta.ssid[sizeof(s_sta.ssid) - 1] = '\0';
+    s_sta.ip[0] = '\0';
+    s_sta.reason = 0;
+    s_sta.retry_left = WIFI_STA_MAX_RETRY;
+    s_sta.state = WIFI_STA_CONNECTING;
+
+    // 顺序很重要：先断开，让 DISCONNECTED 事件在换配置之前跑完。
+    // 否则事件处理任务可能在 set_config 之后才执行，用旧配置再 connect 一次，
+    // 结果卡在上一个网络上。60ms 是给事件队列留的余量，实测足够。
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(60));
+
+    esp_wifi_set_config(WIFI_IF_STA, &wc);
+    esp_wifi_connect();
+}
+
+/* ---- 表单解析与 URL 解码 ---- */
+
+static int hex_val(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void url_decode(const char *src, char *dst, size_t dst_sz)
+{
+    size_t o = 0;
+    for (size_t i = 0; src[i] && (o + 1) < dst_sz; i++) {
+        if (src[i] == '%' && src[i + 1] && src[i + 2]) {
+            int hi = hex_val(src[i + 1]);
+            int lo = hex_val(src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                dst[o++] = (char)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        // 注意：不把 '+' 当空格。前端用 encodeURIComponent，空格是 %20，
+        // SSID 里真出现 '+' 时不该被吃掉。
+        dst[o++] = src[i];
+    }
+    dst[o] = '\0';
+}
+
+// 从 form-urlencoded body 里取字段：匹配 "key=" 出现在开头或 '&' 之后
+static bool form_get(const char *body, const char *key, char *out, size_t out_sz)
+{
+    size_t klen = strlen(key);
+    const char *p = body;
+
+    while (p && *p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t vlen = strcspn(v, "&");
+            char raw[512];
+            if (vlen >= sizeof(raw)) vlen = sizeof(raw) - 1;
+            memcpy(raw, v, vlen);
+            raw[vlen] = '\0';
+            url_decode(raw, out, out_sz);
+            return true;
+        }
+        p = strchr(p, '&');
+        if (p) p++;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+/* ---- HTTP 端点 ---- */
+
+// GET /api/wifi/scan -> 阻塞扫描一次（约 1~3s），返回周围 AP 列表
+static esp_err_t wifi_scan_get_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    esp_wifi_set_ps(WIFI_PS_NONE);       // 扫描期间关省电，否则结果会漏
+
+    esp_err_t err = esp_wifi_scan_start(NULL, true);
+    if (err != ESP_OK) {
+        char b[128];
+        snprintf(b, sizeof(b), "{\"ok\":false,\"error\":\"扫描启动失败: %s\"}",
+                 esp_err_to_name(err));
+        return httpd_resp_sendstr(req, b);
+    }
+
+    uint16_t n = 0;
+    esp_wifi_scan_get_ap_num(&n);
+    if (n > WIFI_SCAN_MAX_AP) n = WIFI_SCAN_MAX_AP;
+
+    wifi_ap_record_t *recs = (wifi_ap_record_t *)calloc(n ? n : 1, sizeof(wifi_ap_record_t));
+    if (!recs) {
+        esp_wifi_clear_ap_list();
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"内存不足\"}");
+    }
+    esp_wifi_scan_get_ap_records(&n, recs);
+
+    char head[64];
+    snprintf(head, sizeof(head), "{\"ok\":true,\"count\":%u,\"aps\":[", (unsigned)n);
+    httpd_resp_send_chunk(req, head, HTTPD_RESP_USE_STRLEN);
+
+    for (uint16_t i = 0; i < n; i++) {
+        char item[320];
+        size_t o = 0;
+
+        // 拼装时每一步都要重新算剩余空间：snprintf 返回的是"想写多少"，
+        // 截断时返回值会大于实际写入，直接累加 o 会让后面的 size 变成负数
+        // （转成 size_t 就是巨大值），进而踩穿缓冲区。
+        int room = (int)sizeof(item) - (int)o;
+        int w = snprintf(item + o, (size_t)room, "%s{\"ssid\":\"", i ? "," : "");
+        if (w < 0) break;
+        o += (size_t)(w >= room ? room - 1 : w);
+
+        for (int k = 0; recs[i].ssid[k]; k++) {
+            unsigned char c = recs[i].ssid[k];
+            room = (int)sizeof(item) - (int)o;
+            if (room <= 8) break;          // 留出转义与结尾的余量
+
+            if (c == '"' || c == '\\') {
+                item[o++] = '\\';
+                item[o++] = (char)c;
+            } else if (c < 0x20) {
+                w = snprintf(item + o, (size_t)room, "\\u%04x", c);
+                if (w < 0) break;
+                o += (size_t)(w >= room ? room - 1 : w);
+            } else {
+                item[o++] = (char)c;
+            }
+        }
+
+        room = (int)sizeof(item) - (int)o;
+        if (room > 1) {
+            w = snprintf(item + o, (size_t)room,
+                         "\",\"rssi\":%d,\"secure\":%s}",
+                         recs[i].rssi,
+                         recs[i].authmode == WIFI_AUTH_OPEN ? "false" : "true");
+            if (w > 0) o += (size_t)(w >= room ? room - 1 : w);
+        }
+
+        httpd_resp_send_chunk(req, item, (ssize_t)o);
+    }
+
+    free(recs);
+    httpd_resp_send_chunk(req, "]}", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send_chunk(req, NULL, 0);      // 结束分块响应
+    return ESP_OK;
+}
+
+// POST /api/wifi/connect  body: ssid=xxx&password=yyy
+static esp_err_t wifi_connect_post_handler(httpd_req_t *req)
+{
+    char body[512];
+    int total = req->content_len;
+    if (total <= 0 || total >= (int)sizeof(body)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"请求体长度不合法\"}");
+    }
+
+    int got = 0;
+    while (got < total) {
+        int r = httpd_req_recv(req, body + got, total - got);
+        if (r <= 0) {
+            httpd_resp_set_status(req, "400 Bad Request");
+            return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"读取请求体失败\"}");
+        }
+        got += r;
+    }
+    body[got] = '\0';
+
+    char ssid_raw[200] = {0}, ssid[33] = {0};
+    char pass_raw[200] = {0}, pass[65] = {0};
+
+    if (!form_get(body, "ssid", ssid_raw, sizeof(ssid_raw)) || !ssid_raw[0]) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"SSID 不能为空\"}");
+    }
+    form_get(body, "password", pass_raw, sizeof(pass_raw));
+
+    // 截断到协议上限：SSID 32 字节、WPA2 密码 63 字节
+    snprintf(ssid, sizeof(ssid), "%.32s", ssid_raw);
+    snprintf(pass, sizeof(pass), "%.63s", pass_raw);
+
+    esp_err_t err = sta_save_cred(ssid, pass);
+    printf("[WIFI] 收到配网请求: ssid=\"%s\" pass=%s (NVS 保存 %s)\n",
+           ssid, pass[0] ? "已填写" : "空", err == ESP_OK ? "成功" : "失败");
+
+    // 即便落盘失败也继续连，只是重启后要重配
+    sta_apply_cred(ssid, pass);
+
+    char b[160];
+    snprintf(b, sizeof(b), "{\"ok\":true,\"ssid\":\"%.32s\",\"saved\":%s}",
+             ssid, err == ESP_OK ? "true" : "false");
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_sendstr(req, b);
+}
+
+// POST /api/wifi/forget -> 清除保存的凭据并断开
+static esp_err_t wifi_forget_post_handler(httpd_req_t *req)
+{
+    sta_clear_cred();
+    esp_wifi_disconnect();
+    s_sta.state = WIFI_STA_IDLE;
+    s_sta.ip[0] = '\0';
+    s_sta.ssid[0] = '\0';
+    s_sta.reason = 0;
+    s_sta.retry_left = 0;
+    printf("[WIFI] 已清除保存的 Wi-Fi 凭据\n");
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+// GET /api/wifi/status -> 前端轮询连接状态
+static esp_err_t wifi_status_get_handler(httpd_req_t *req)
+{
+    // 连接状态下补一次实时 RSSI，比断开时的旧值有意义
+    if (s_sta.state == WIFI_STA_CONNECTED) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) s_sta.rssi = ap.rssi;
+    }
+
+    char saved[40] = {0};
+    char s_ssid[33] = {0}, s_pass[65] = {0};
+    if (sta_load_cred(s_ssid, sizeof(s_ssid), s_pass, sizeof(s_pass))) {
+        snprintf(saved, sizeof(saved), "%.32s", s_ssid);
+    }
+
+    char b[420];
+    snprintf(b, sizeof(b),
+             "{\"ok\":true,\"state\":\"%s\",\"ssid\":\"%.32s\",\"ip\":\"%s\",\"rssi\":%d,"
+             "\"reason\":%d,\"reason_text\":\"%s\",\"saved_ssid\":\"%s\","
+             "\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\"}",
+             sta_state_str(), s_sta.ssid, s_sta.ip, s_sta.rssi,
+             s_sta.reason, sta_reason_str(s_sta.reason), saved,
+             WIFI_PORTAL_SSID, WIFI_PORTAL_IP);
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, b);
+}
+
 /* ----------------- HTTP 请求路由处理 ----------------- */
 
 // GET /favicon.ico -> 204 No Content
@@ -1249,6 +1663,9 @@ esp_err_t wifi_portal_start(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     esp_netif_t *ap_netif = esp_netif_create_default_wifi_ap();
+    // STA 接口必须先建出来，APSTA 模式下两个 netif 同时存在。
+    // 建了但没连路由器也不影响 AP —— 这是"配网失败仍能救回来"的基础。
+    s_sta_netif = esp_netif_create_default_wifi_sta();
 
     // 配置 AP 的静态网关 IP: 192.168.4.1
     esp_netif_ip_info_t ip_info;
@@ -1274,18 +1691,34 @@ esp_err_t wifi_portal_start(void)
         },
     };
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
+
+    // 事件必须在 esp_wifi_start 之前注册，否则会漏掉 STA_START
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &sta_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &sta_event_handler, NULL));
+
     ESP_ERROR_CHECK(esp_wifi_start());
 
     ESP_LOGI(TAG, "Wi-Fi SoftAP started. SSID: %s, IP: %s", WIFI_PORTAL_SSID, WIFI_PORTAL_IP);
+
+    // 开机自动连上次保存的网络：连上就多一个局域网 IP，连不上也不影响热点
+    {
+        char a_ssid[33] = {0}, a_pass[65] = {0};
+        if (sta_load_cred(a_ssid, sizeof(a_ssid), a_pass, sizeof(a_pass))) {
+            printf("[WIFI] 发现已保存的网络 \"%s\"，开机自动连接\n", a_ssid);
+            sta_apply_cred(a_ssid, a_pass);
+        } else {
+            printf("[WIFI] 尚无保存的 Wi-Fi，仅开热点模式（可在设置页配网）\n");
+        }
+    }
 
     // 3. 启动 DNS 劫持后台服务
     xTaskCreate(dns_server_task, "dns_server", 2560, NULL, 5, &s_dns_task_handle);
 
     // 4. 启动 HTTP 嵌入式 Web 工作台服务
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
-    http_cfg.max_uri_handlers = 8;
+    http_cfg.max_uri_handlers = 12;      // 现有 4 个 + Wi-Fi 配网 4 个，留余量
     http_cfg.stack_size = 8192;
     http_cfg.lru_purge_enable = true;
 
@@ -1321,6 +1754,39 @@ esp_err_t wifi_portal_start(void)
             .user_ctx = NULL
         };
         httpd_register_uri_handler(s_http_server, &upload_uri);
+
+        // 设置页：Wi-Fi 配网三件套 + 忘记网络
+        httpd_uri_t wifi_scan_uri = {
+            .uri = "/api/wifi/scan",
+            .method = HTTP_GET,
+            .handler = wifi_scan_get_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_http_server, &wifi_scan_uri);
+
+        httpd_uri_t wifi_connect_uri = {
+            .uri = "/api/wifi/connect",
+            .method = HTTP_POST,
+            .handler = wifi_connect_post_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_http_server, &wifi_connect_uri);
+
+        httpd_uri_t wifi_status_uri = {
+            .uri = "/api/wifi/status",
+            .method = HTTP_GET,
+            .handler = wifi_status_get_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_http_server, &wifi_status_uri);
+
+        httpd_uri_t wifi_forget_uri = {
+            .uri = "/api/wifi/forget",
+            .method = HTTP_POST,
+            .handler = wifi_forget_post_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_http_server, &wifi_forget_uri);
 
         ESP_LOGI(TAG, "HTTP Server started on http://%s/", WIFI_PORTAL_IP);
         return ESP_OK;

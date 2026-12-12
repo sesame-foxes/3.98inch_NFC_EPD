@@ -137,6 +137,8 @@ void app_main(void) {
     printf("  [READY] 设备已就绪！您可以通过以下方式使用：\n");
     printf("  【无线直传】连接 Wi-Fi: %s (开放无密码)\n", WIFI_PORTAL_SSID);
     printf("             手机/电脑访问: http://%s/\n", WIFI_PORTAL_IP);
+    printf("  【联网使用】网页「设置」页可连家里路由器，连上后会打印设备局域网 IP，\n");
+    printf("             手机/电脑接到同一个路由器即可用那个 IP 打开本页。\n");
     printf("  【串口指令】输入 'r' 重新刷入当前 RAM 内存中的缓存图像\n");
     printf("             输入 'u' 启动串口十六进制流直传加载 RAM\n");
     printf("==========================================================\n\n");
