@@ -809,9 +809,10 @@ static void nfc_refresh_worker_task(void *pvParameters)
 
     if (d4_rc == 1) {
         printf("\n[Stage 5.1] D4 已回 9000 -> 立刻开始 DE 轮询"
-               "（间隔 %dms，预算 %ds，判据 DE=00）...\n",
-               EPD_D4_DE_POLL_GAP_MS, EPD_D4_DE_POLL_BUDGET_MS / 1000);
-        snprintf(s_status_msg, sizeof(s_status_msg), "屏幕已受理刷新，正在按 0.5s 间隔查询 DE...");
+               "（单次超时 %dms，间隔 %dms，预算 %ds，判据 DE=00）...\n",
+               EPD_D4_DE_POLL_TO_MS, EPD_D4_DE_POLL_GAP_MS,
+               EPD_D4_DE_POLL_BUDGET_MS / 1000);
+        snprintf(s_status_msg, sizeof(s_status_msg), "屏幕已受理刷新，正在密集查询 DE...");
         s_progress_percent = 86;
 
         uint32_t t_start = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
@@ -825,7 +826,7 @@ static void nfc_refresh_worker_task(void *pvParameters)
             probe_cnt++;
             uint8_t st = 0xFF;
             uint16_t agc_now = pn5180_get_agc();
-            if (epd_query_de_to(&st, EPD_DE_POLL_TO_MS)) {
+            if (epd_query_de_to(&st, EPD_D4_DE_POLL_TO_MS)) {
                 de_ans++;
                 if (st == 0x00) {
                     // D4U 的完成判据：只要有应答且为 00 就算刷新完成，不做连续 N 次确认
@@ -868,7 +869,8 @@ static void nfc_refresh_worker_task(void *pvParameters)
                      (unsigned long)(elapsed / 1000u), EPD_D4_DE_POLL_BUDGET_MS / 1000,
                      de_ans, de_none_cnt);
 
-            // D4U 的节奏：查询 -> sleep(0.5) -> 再查。间隔用可中断等待，停止按钮仍有效。
+            // 节奏见 EPD_D4_DE_POLL_TO_MS 注释：一轮约 0.65s（两次空中等待 + 间隔），
+            // 接近 D4U 的 0.5s。间隔用可中断等待，停止按钮仍有效。
             if (!refresh_wait_ms(EPD_D4_DE_POLL_GAP_MS)) {
                 refresh_abort_exit_post("D4 后 DE 轮询");
             }

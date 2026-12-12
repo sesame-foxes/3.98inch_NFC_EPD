@@ -369,6 +369,13 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
             </select>
           </div>
           <div class="tune-row">
+            <span class="tune-lbl">传输压缩</span>
+            <select id="s_compress" class="rot-select" onchange="onCompressChange()">
+              <option value="on" selected>LZO 压缩（正常 · 约 53 包）</option>
+              <option value="off">不压缩（诊断 · 约 477 包 / 3 分钟）</option>
+            </select>
+          </div>
+          <div class="tune-row">
             <span class="tune-lbl">旋转朝向</span>
             <div class="tune-opts">
               <button type="button" class="btn-opt active" id="btn_rot_0" onclick="setImgRot(0)">0°</button>
@@ -522,6 +529,7 @@ let g_panel_type = 'A0'; // 屏幕型号（映射全在浏览器端，切档即�
                          //   'A1'  直通 —— A1 屏用，实测一直正常，分支不要动
                          //   'A0'  列交错双驱 —— A0 屏，标定图实测确定（见 mapPanelType）
                          //   'A0x' 留档：参考实现的交错公式，实测左右两半对调，不要选
+let g_compress_on = true; // 是否 LZO 压缩。关掉 = 走 literal 流（诊断用，见 onCompressChange）
 let g_W = 552;
 let g_H = 768;
 
@@ -597,6 +605,15 @@ function onScreenRotChange() {
 /* ---------------- 屏幕型号切换 ---------------- */
 function onPanelTypeChange() {
   g_panel_type = document.getElementById('s_panel').value;
+}
+
+/* ---------------- 传输压缩开关（诊断） ---------------- */
+// 关闭压缩后每块直接发 literal 流：块数不变，但每块要从 1 个子包涨到 9 个，
+// 53 块 => 约 477 包，按 300ms 块间隙算 3 分钟左右。唯一用途是验证
+// "屏端 LZO 解码器吃不消我们的压缩 token" 这个假设：literal 流只有字面量，
+// 任何 LZO 解码器都能还原。若 literal 能刷完，问题就锁定在压缩器。
+function onCompressChange() {
+  g_compress_on = document.getElementById('s_compress').value === 'on';
 }
 
 /* ---------------- 视口标签切换 ---------------- */
@@ -1632,7 +1649,7 @@ function buildD3Packets(packedImage) {
   for (let block = 0; block < totalBlocks; block++) {
     const offset = block * D3_BLOCK_SIZE;
     const chunk = packedImage.subarray(offset, Math.min(offset + D3_BLOCK_SIZE, packedImage.length));
-    const cChunk = compressedLzo(chunk);
+    const cChunk = g_compress_on ? compressedLzo(chunk) : literalLzo(chunk);
 
     // 回环校验：解压回来必须逐字节一致。不一致说明压缩器出错，
     // 这一块发过去屏幕只会回 SW=6992（LZO 解压失败），不如现在就停下。
@@ -1779,7 +1796,7 @@ function startUploadAndRefresh() {
   progPercent.textContent = '5%';
   const warnReset = document.getElementById('prog_warn');
   if (warnReset) { warnReset.style.display = 'none'; warnReset.textContent = ''; }
-  progStatus.textContent = `本地图像引擎处理中 (${g_panel_type} 屏物理映射 + LZO1X压缩)...`;
+  progStatus.textContent = `本地图像引擎处理中 (${g_panel_type} 屏物理映射 + ${g_compress_on ? 'LZO1X压缩' : '不压缩 literal 流'})...`;
   g_is_refreshing = true;
   g_stop_requested = false;
   setStopVisible(true);   // 与"本地计算"同时出现：逐字节回环校验那 12ms 不至于让按钮闪一下
