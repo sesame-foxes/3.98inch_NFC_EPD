@@ -117,6 +117,10 @@ jobs:
           name: ${{ github.ref_name }} · ESP32-C3 NFC EPD 固件
           # latest 标记留给下面的 latest Release，否则两条 Release 会互相抢
           make_latest: false
+          # 显式 false：删过 tag 再重推时，原 Release 会被 GitHub 转成 draft，
+          # 而 softprops 对已存在的 Release 走 PATCH、不传 draft 就不会解除草稿态。
+          # 写明 false 才能把它重新发布出来（正常新建时本来就是 false，无副作用）。
+          draft: false
           body: |
             **版本** `${{ github.ref_name }}` · **commit** `${{ steps.meta.outputs.sha }}`
             构建 #${{ github.run_number }} · 提交时间 ${{ steps.meta.outputs.date }}
@@ -174,6 +178,7 @@ jobs:
           tag_name: latest
           name: 最新版 · ${{ github.ref_name }}
           make_latest: true
+          draft: false
           body: |
             **当前最新版本** `${{ github.ref_name }}` · **commit** `${{ steps.meta.outputs.sha }}`
             构建 #${{ github.run_number }} · 提交时间 ${{ steps.meta.outputs.date }}
