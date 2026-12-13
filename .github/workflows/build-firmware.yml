@@ -65,6 +65,15 @@ jobs:
           echo "is_latest_v=${is_latest_v}" >> "$GITHUB_OUTPUT"
           echo "is_latest_v=${is_latest_v}（1=推动 latest，0=只发自己的 tag Release）"
 
+      # 固件内嵌的前端页面是 firmware/main/epd_studio_html.h（gzip 后的 C 数组），
+      # 而不是 tools/epd_studio.html —— 两者靠手动脚本同步，改了 HTML 忘记重新生成 .h 时，
+      # CI 会把旧页面编进固件，烧到板上一看还是旧 UI（已实际踩过这个坑）。
+      # 这里无条件重跑一次生成：以仓库里的 HTML 为准，覆盖提交里可能过期的 .h。
+      # 脚本只用标准库，且用 Path(__file__) 定位根目录，不依赖 cwd 与 IDF 环境，
+      # 所以放在 source export.sh 之前、不需要 working-directory。
+      - name: Embed frontend HTML
+        run: python3 tools/update_html_header.py
+
       - name: Select ESP32-C3 target
         working-directory: firmware
         run: |
