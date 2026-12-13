@@ -35,7 +35,7 @@ extern "C" {
  * ISO-DEP 接收状态，块号随即错位。
  */
 #define EPD_D3_SUBPACKET_GAP_MS 12
-#define EPD_D3_BLOCK_GAP_MS     300
+#define EPD_D3_BLOCK_GAP_MS     500
 
 // D4 报文里的高压泵预充脉宽（单位 100ms，合法范围 100~12700）。
 //
