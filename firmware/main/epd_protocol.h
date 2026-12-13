@@ -34,8 +34,8 @@ extern "C" {
  * 同理也不得插入 500ms 级别的长回血：无调制时间超过屏幕 FWT 会丢掉
  * ISO-DEP 接收状态，块号随即错位。
  */
-#define EPD_D3_SUBPACKET_GAP_MS 12
-#define EPD_D3_BLOCK_GAP_MS     500
+#define EPD_D3_SUBPACKET_GAP_MS 10
+#define EPD_D3_BLOCK_GAP_MS     120
 
 // D4 报文里的高压泵预充脉宽（单位 100ms，合法范围 100~12700）。
 //
@@ -48,7 +48,7 @@ extern "C" {
 //
 // 已量化的可用边界（A0 档，深色像素占比）：10% 能完整刷出，25% 只闪一下。
 // 报文 `F0 D4 94 80 00` 与 huawei-epd-pn532 / D4U 逐字节一致，A1 屏在这档一直正常。
-#define EPD_D4_POWER_MS 2000
+#define EPD_D4_POWER_MS 2500
 
 // D4 之前的纯载波余量（不调制，只给屏充储能电容）。
 // 参考实现是 0（D3 结束直接发 D4）。
@@ -64,7 +64,7 @@ extern "C" {
 //   3500ms -> 当前值，在 2500 的临界点上留 1s 余量，避免"图稍复杂/屏稍偏"就掉回去
 // 判据只能用"目标图能不能刷完"。曾用 AGC 曲线判定本参数无效（D4 后 200ms 冲 187、
 // 1s 跌回 146），那条依据是错的：AGC 是接收链增益，不反映供电余量。
-#define EPD_PRE_D4_CARRIER_MS 3500
+#define EPD_PRE_D4_CARRIER_MS 4000
 
 // D4 等最终应答的兜底预算（屏幕一帧都不回时用）。
 // S(WTX) 之后的等待由传输层按 WTXM 窗口控制，这里只兜底 power + 8s ≈ 10s。
@@ -118,7 +118,7 @@ extern "C" {
 // 反而把唯一的发射动作压在刷新窗口里。已回退到稀疏探活（30s 一次）。
 // 若出现"缺一块 / 半幅"，第一个加回去的是这里的保场时长（34 -> 42），不要动块间隙。
 #define EPD_D4_OK_POLL_MS                30000  // 探活间隔：纯保场为主，30s 才打扰一次
-#define EPD_D4_OK_POLL_SECONDS           34     // 同会话探活总预算（不打断会话）
+#define EPD_D4_OK_POLL_SECONDS           30     // 同会话探活总预算（不打断会话）
 
 typedef struct {
     uint8_t block;

@@ -162,7 +162,7 @@ flowchart LR
 1. **Stage 1 · 智能寻卡与谐振检测** (`firmware/main/iso14443_isodep.c`)：
    - 开启 PN5180 13.56MHz 射频场，下发 7-bit 短帧 `0x7A`（备选 `0x52` WUPA）唤醒被动标签；
    - 执行防冲突级联 CL1（`0x93 0x20`），校验 BCC 后执行 Select CL1（`0x93 0x70`），获取 4 字节 UID 与 SAK；
-   - 读取 PN5180 `REG_RF_STATUS` 寄存器获取 AGC 值（数值越小耦合越强；实测 <150 最稳，150~195 可用，**≥195 属弱耦合**，中途没应答/TIMEOUT 基本都是这一档，需压紧屏幕或微调贴合位置），若耦合不佳则自动执行射频复位。
+   - 读取 PN5180 `REG_RF_STATUS` 寄存器获取 AGC 值（最佳贴合 coupling 约 130~190），若耦合不佳则自动执行射频复位。
 2. **Stage 2 · 母线储能预充电 (2000ms)** (`firmware/main/wifi_portal.c`)：
    - 保持 13.56MHz 纯正弦波无调制连续发射 2000ms，为被动标签内部的 3.3V 储能电容母线充满电量。
 3. **Stage 3 · ISO-DEP (RATS) 握手与安全 PIN 认证** (`firmware/main/epd_driver.c`)：
