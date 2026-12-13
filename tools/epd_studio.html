@@ -439,7 +439,7 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
             <span class="agcmon-unit">/ 1023</span>
             <div class="agcmon-bar"><div class="agcmon-fill" id="agcmon_fill"></div></div>
           </div>
-          <div class="agcmon-hint" id="agcmon_hint">点「开始检测」会开启射频场并持续采样，用来调整屏幕与天线的相对位置；关闭检测时自动关场。数值越高，屏能从射频场里取到的能量越多——刷写也更稳。</div>
+          <div class="agcmon-hint" id="agcmon_hint">点「开始检测」会开启射频场并持续采样；关闭检测时自动关场。AGC 值仅供调整屏幕与线圈相对位置时参考：看读数是否稳定、挪动时怎么变，不代表刷写能否成功。</div>
           <button type="button" class="btn-secondary" style="width:100%;margin-top:10px" id="btn_agcmon" onclick="toggleAgcMonitor()">开始检测</button>
         </div>
 
@@ -2190,6 +2190,9 @@ async function wifiFetchJson(url, opts){
 }
 
 /* ---------------- AGC 实时检测（设置页开关） ----------------
+   AGC 是接收链增益，不是场强也不是能量：绝对值不预测刷写成败（130/150/198/260
+   都有成有败），基线还随天线几何/匹配改变（小圈 ~150、两圈大铜线 ~260），跨天线不可比。
+   本功能只作为"调整屏幕与线圈相对位置"的相对参考——看读数是否稳定、挪动时怎么变。
    开关直接联动射频场：开始检测 -> 固件起场并 10Hz 采样；关闭检测 -> 固件关场。
    本页以 5Hz（200ms）拉取缓存：采样比拉取快一倍，保证每次拿到新值又不打满 HTTP。
    刷写一开始固件会自动关掉检测并关场（D3 收发对总线时序敏感），
@@ -2233,15 +2236,12 @@ function agcMonRender(d){
   valEl.textContent = v;
   fillEl.style.width = Math.min(100, v / 1023 * 100) + '%';
 
-  // 阈值来自本机实测：≥200 时传输几乎不失败；195~200 是临界带（A0 正图会挂）；
-  // <100 时即使握手成功也刷不动。换硬件需重新标定，这里只用来说明量级。
-  let txt, color;
-  if(v >= 200){      txt = '场强充足 · 传输与刷写都稳';        color = '#2ea043'; }
-  else if(v >= 150){ txt = '尚可 · 重负载图像可能刷不动';      color = 'var(--gold)'; }
-  else if(v >= 100){ txt = '偏弱 · 建议压紧屏幕或调整位置';    color = '#d9534f'; }
-  else {             txt = '不足 · 刷写大概率失败，先调位置';  color = '#d9534f'; }
-  fillEl.style.background = color;
-  hintEl.textContent = txt + '　（本轮 min ' + d.min + ' / max ' + d.max + '）';
+  // AGC 绝对值不预测刷写成败：同一个数（130/150/198/260）都有成有败，
+  // 且基线随天线几何/匹配而变（小圈 ~150、两圈大铜线 ~260），跨天线不可比。
+  // 它只能当"调整位置时的相对参考"——看挪动屏幕时读数是否朝一个方向稳定变化。
+  // 因此这里不再按阈值给"稳/不稳"的判断，只报数与本轮波动区间。
+  fillEl.style.background = 'var(--ink)';
+  hintEl.textContent = '仅供调整位置参考（看稳定性，不预测刷写）　（本轮 min ' + d.min + ' / max ' + d.max + '）';
 }
 
 async function pollAgc(){
@@ -2279,7 +2279,7 @@ function agcMonIdle(){
   valEl.textContent = '--';
   fillEl.style.width = '0%';
   fillEl.style.background = '';
-  hintEl.textContent = '点「开始检测」会开启射频场并持续采样，用来调整屏幕与天线的相对位置；关闭检测时自动关场。数值越高，屏能从射频场里取到的能量越多——刷写也更稳。';
+  hintEl.textContent = '点「开始检测」会开启射频场并持续采样；关闭检测时自动关场。AGC 值仅供调整屏幕与线圈相对位置时参考：看读数是否稳定、挪动时怎么变，不代表刷写能否成功。';
 }
 
 // 进入设置页时与固件对齐：页面刷新过、或别的页面把开关关掉了，都能恢复正确状态。
