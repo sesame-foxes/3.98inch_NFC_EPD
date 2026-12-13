@@ -115,6 +115,14 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
 .wifi-ipbox .hint{font-size:11.5px;color:var(--text-muted);margin-top:6px;line-height:1.5}
 .wifi-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--text-muted);margin-top:12px}
 .wifi-tip{font-size:11.5px;color:var(--text-muted);line-height:1.6;margin-top:10px}
+
+/* AGC 实时检测（设置页） */
+.agcmon-box{display:flex;align-items:center;gap:7px;padding:12px 14px;border-radius:14px;background:var(--sunk)}
+.agcmon-val{font-size:28px;font-weight:650;line-height:1;font-variant-numeric:tabular-nums;min-width:56px}
+.agcmon-unit{font-size:11px;color:var(--text-muted);white-space:nowrap}
+.agcmon-bar{flex:1;height:6px;border-radius:99px;background:var(--border);overflow:hidden;margin-left:4px}
+.agcmon-fill{height:100%;width:0%;border-radius:99px;background:var(--ink);transition:width .18s ease,background .18s ease}
+.agcmon-hint{font-size:11.5px;color:var(--text-muted);line-height:1.6;margin-top:10px}
 .state-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--text-muted);margin-right:5px;vertical-align:1px}
 .state-dot.on{background:#2ea043}.state-dot.bad{background:#d9534f}.state-dot.wait{background:var(--gold)}
 .card{background:var(--card-bg);border-radius:var(--r);padding:16px;box-shadow:var(--shadow);border:1px solid var(--border)}
@@ -424,6 +432,17 @@ input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;bac
 
       <!-- 设置 · Wi-Fi 配网 (Tab 3) -->
       <section class="sec" data-p="3">
+        <div class="card">
+          <div class="card-title">AGC 实时检测<small id="agcmon_state"><span class="state-dot"></span>已关闭</small></div>
+          <div class="agcmon-box">
+            <span class="agcmon-val mono" id="agcmon_val">--</span>
+            <span class="agcmon-unit">/ 1023</span>
+            <div class="agcmon-bar"><div class="agcmon-fill" id="agcmon_fill"></div></div>
+          </div>
+          <div class="agcmon-hint" id="agcmon_hint">点「开始检测」会开启射频场并持续采样，用来调整屏幕与天线的相对位置；关闭检测时自动关场。数值越高，屏能从射频场里取到的能量越多——刷写也更稳。</div>
+          <button type="button" class="btn-secondary" style="width:100%;margin-top:10px" id="btn_agcmon" onclick="toggleAgcMonitor()">开始检测</button>
+        </div>
+
         <div class="card">
           <div class="card-title">设备网络<small id="net_state"><span class="state-dot"></span>检测中</small></div>
           <div class="wifi-ipbox">
@@ -1804,6 +1823,10 @@ function startUploadAndRefresh() {
   const progStatus = document.getElementById('prog_status');
   const progPercent = document.getElementById('prog_percent');
 
+  // 刷写一开始就停掉 AGC 检测：固件侧也会自动关（D3 收发对总线时序敏感），
+  // 这里同步停表只是让按钮文案立刻跟着变，不用等下一拍轮询。
+  if (g_agcmon_on) agcMonApplyUi(false);
+
   progressPanel.style.display = 'block';
   progFill.style.background = 'var(--primary)';
   progFill.style.width = '5%';
@@ -2140,7 +2163,7 @@ function setMode(m){document.body.dataset.mode=m;}
 function toggleEdit(){setMode(document.body.dataset.mode==='edit'?'view':'edit');}
 (function(){const st=document.querySelector('.stage'),dk=document.getElementById('dock');st.addEventListener('click',()=>setMode('view'));dk.addEventListener('click',e=>{if(!e.target.closest('.dock-act,.grip'))setMode('edit');});})();
 /* ---- UI helpers: mobile dock tabs + capsule meter ---- */
-function setDockTab(i){const d=document.getElementById('dock');d.dataset.t=i;d.querySelectorAll('.dtab').forEach((b,k)=>b.classList.toggle('on',k===i));if(i===3)wifiRefreshStatus();}
+function setDockTab(i){const d=document.getElementById('dock');d.dataset.t=i;d.querySelectorAll('.dtab').forEach((b,k)=>b.classList.toggle('on',k===i));if(i===3){wifiRefreshStatus();agcMonSync();}}
 (function(){const ids=['black','white','yellow','red'],bar=document.getElementById('meter');
 const upd=()=>ids.forEach((k,i)=>{bar.children[i].style.flexGrow=parseFloat(document.getElementById('stat_'+k).textContent)||0;});
 const mo=new MutationObserver(upd);ids.forEach(k=>mo.observe(document.getElementById('stat_'+k),{childList:true,characterData:true,subtree:true}));upd();})();
@@ -2164,6 +2187,108 @@ async function wifiFetchJson(url, opts){
   const r = await fetch(url, Object.assign({cache:'no-store'}, opts || {}));
   if(!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
+}
+
+/* ---------------- AGC 实时检测（设置页开关） ----------------
+   开关直接联动射频场：开始检测 -> 固件起场并 10Hz 采样；关闭检测 -> 固件关场。
+   本页以 5Hz（200ms）拉取缓存：采样比拉取快一倍，保证每次拿到新值又不打满 HTTP。
+   刷写一开始固件会自动关掉检测并关场（D3 收发对总线时序敏感），
+   本页在下一拍发现 on=false 就自动停表并恢复按钮文案。 */
+let g_agcmon_timer = null;
+let g_agcmon_on = false;
+
+function agcMonApplyUi(on){
+  g_agcmon_on = on;
+  if(g_agcmon_timer){ clearInterval(g_agcmon_timer); g_agcmon_timer = null; }
+  const b = document.getElementById('btn_agcmon');
+  const st = document.getElementById('agcmon_state');
+  if(b) b.textContent = on ? '停止检测' : '开始检测';
+  if(st) st.innerHTML = on
+    ? '<span class="state-dot on"></span>检测中'
+    : '<span class="state-dot"></span>已关闭';
+  if(on) g_agcmon_timer = setInterval(pollAgc, 200);
+}
+
+function agcMonRender(d){
+  const valEl = document.getElementById('agcmon_val');
+  const fillEl = document.getElementById('agcmon_fill');
+  const hintEl = document.getElementById('agcmon_hint');
+  if(!valEl) return;
+
+  const reset = (txt) => {
+    valEl.textContent = '--';
+    fillEl.style.width = '0%';
+    fillEl.style.background = '';
+    hintEl.textContent = txt;
+  };
+
+  if(!d.rf) return reset('检测已开但射频场未起来，请检查天线/供电后重新点一次检测。');
+  // age_ms < 0：这一轮还没采到有效值；过大：最近一次有效采样已经过期。
+  // 0 只代表 RX 空闲或 SPI 读失败，绝不能当读数显示，否则会误判成"场弱"。
+  if(d.age_ms < 0 || d.age_ms > 1500){
+    return reset('暂时读不到有效值（寻卡间隙 RX 空闲），稍等会自动恢复。');
+  }
+
+  const v = d.agc | 0;
+  valEl.textContent = v;
+  fillEl.style.width = Math.min(100, v / 1023 * 100) + '%';
+
+  // 阈值来自本机实测：≥200 时传输几乎不失败；195~200 是临界带（A0 正图会挂）；
+  // <100 时即使握手成功也刷不动。换硬件需重新标定，这里只用来说明量级。
+  let txt, color;
+  if(v >= 200){      txt = '场强充足 · 传输与刷写都稳';        color = '#2ea043'; }
+  else if(v >= 150){ txt = '尚可 · 重负载图像可能刷不动';      color = 'var(--gold)'; }
+  else if(v >= 100){ txt = '偏弱 · 建议压紧屏幕或调整位置';    color = '#d9534f'; }
+  else {             txt = '不足 · 刷写大概率失败，先调位置';  color = '#d9534f'; }
+  fillEl.style.background = color;
+  hintEl.textContent = txt + '　（本轮 min ' + d.min + ' / max ' + d.max + '）';
+}
+
+async function pollAgc(){
+  try{
+    const d = await wifiFetchJson('/api/agc');
+    if(!d.on && g_agcmon_on){ agcMonApplyUi(false); return; }   // 被固件自动关闭（刷写开始）
+    agcMonRender(d);
+  }catch(e){
+    /* 单次网络抖动不处理，下一拍重试；连续失败也只是数字不更新 */
+  }
+}
+
+async function toggleAgcMonitor(){
+  const want = !g_agcmon_on;
+  try{
+    const d = await wifiFetchJson('/api/agc/monitor?on=' + (want ? 1 : 0), {method:'POST'});
+    if(!d.ok){
+      const hintEl = document.getElementById('agcmon_hint');
+      if(hintEl) hintEl.textContent = d.msg || '暂时无法开启。';
+      return;
+    }
+    agcMonApplyUi(!!d.on);
+    if(d.on) pollAgc();
+  }catch(e){
+    const hintEl = document.getElementById('agcmon_hint');
+    if(hintEl) hintEl.textContent = '与板子通信失败，检查网络后重试。';
+  }
+}
+
+function agcMonIdle(){
+  const valEl = document.getElementById('agcmon_val');
+  const fillEl = document.getElementById('agcmon_fill');
+  const hintEl = document.getElementById('agcmon_hint');
+  if(!valEl) return;
+  valEl.textContent = '--';
+  fillEl.style.width = '0%';
+  fillEl.style.background = '';
+  hintEl.textContent = '点「开始检测」会开启射频场并持续采样，用来调整屏幕与天线的相对位置；关闭检测时自动关场。数值越高，屏能从射频场里取到的能量越多——刷写也更稳。';
+}
+
+// 进入设置页时与固件对齐：页面刷新过、或别的页面把开关关掉了，都能恢复正确状态。
+async function agcMonSync(){
+  try{
+    const d = await wifiFetchJson('/api/agc');
+    agcMonApplyUi(!!d.on);
+    if(d.on) agcMonRender(d); else agcMonIdle();
+  }catch(e){ /* 离线时保持当前显示 */ }
 }
 
 async function wifiRefreshStatus(){

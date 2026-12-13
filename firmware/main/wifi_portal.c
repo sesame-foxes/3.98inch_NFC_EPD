@@ -53,6 +53,28 @@ static uint8_t s_epd_ram_buf[EPD_RAM_MAX_LEN];
 static int s_packet_count = 0;
 static int s_total_wire_bytes = 0;
 
+// ---------------- AGC 实时监测（设置页开关驱动）----------------
+//
+// 为什么单独开一个任务采样、而不是让 HTTP handler 来了就读：
+//   /api/status 的节拍由前端决定（2.5s），调整屏幕位置时根本看不出读数怎么变；
+//   而且每次请求都现场读寄存器，等于让 SPI 访问频率跟着浏览器走，无法预期。
+// 独立任务固定 10Hz 采样、HTTP 只取缓存，总线占用恒定且与请求数无关。
+//
+// 10Hz（100ms）的取法：一次 REG_RF_STATUS 读约 30~60µs，占空比 <0.1%，
+// 对射频毫无影响；人眼调位置要看出变化至少需要 5Hz，10Hz 已经足够顺滑，
+// 再快只会让前端多拉几次请求而不增加信息。
+//
+// 读到 0 一律不写进统计：场开着时也会读到 0（两次寻卡之间的 RX 空闲期，
+// 寄存器归 0；或 SPI 读失败），把它当样本会让显示在 195 和 0 之间乱跳。
+// 所以缓存保留"最近一次有效值 + 采样时刻"，前端用 age_ms 表达"多久没读到有效值"。
+#define AGC_MON_PERIOD_MS   100
+#define AGC_MON_IDLE_MS     200     // 关闭时任务的自旋周期，避免空转吃 CPU
+static volatile bool     s_agc_mon_on  = false;
+static volatile uint16_t s_agc_mon_val = 0;
+static volatile int64_t  s_agc_mon_ts  = 0;      // 最近一次有效采样时刻（us，0=还没有）
+static volatile uint16_t s_agc_mon_min = 0xFFFF;
+static volatile uint16_t s_agc_mon_max = 0;
+
 /* ----------------- DNS 劫持 (Captive Portal) ----------------- */
 static void dns_server_task(void *pvParameters)
 {
@@ -119,6 +141,27 @@ static void dns_server_task(void *pvParameters)
 
             sendto(s_dns_socket, rx_buffer, idx, 0, (struct sockaddr *)&client_addr, client_len);
         }
+    }
+}
+
+static void agc_monitor_task(void *pvParameters)
+{
+    while (1) {
+        if (!s_agc_mon_on) {
+            vTaskDelay(pdMS_TO_TICKS(AGC_MON_IDLE_MS));
+            continue;
+        }
+        // 场没开时不采样：关场后寄存器里是上一轮的残留值，读出来会显得"场还在"。
+        if (pn5180_is_rf_on()) {
+            uint16_t v = pn5180_get_agc();
+            if (v > 0) {          // 0 = RX 空闲期或 SPI 读失败，不写进统计（见上方注释）
+                s_agc_mon_val = v;
+                s_agc_mon_ts  = esp_timer_get_time();
+                if (v < s_agc_mon_min) s_agc_mon_min = v;
+                if (v > s_agc_mon_max) s_agc_mon_max = v;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(AGC_MON_PERIOD_MS));
     }
 }
 
@@ -378,6 +421,16 @@ static void refresh_abort_exit_impl(const char *where, bool post_d4)
 // 22 低于 WiFi（beacon 不断）又远高于 HTTP/DNS（探测请求插不进 SPI 时序）。
 static void nfc_refresh_worker_task(void *pvParameters)
 {
+    // 刷写一开始就强制关掉 AGC 监测：D3 每块的收发对总线时序极敏感，
+    // 多一路 10Hz 的寄存器读虽然不会交错（mutex 保证原子），但会排进间隙里
+    // 拉长交互。设置页那个开关由此自动关闭，前端从 /api/agc 的 on 字段同步过去。
+    // 场不用在这里关：紧跟着的 Stage 0 冷复位会 pn5180_rf_field_off()，
+    // 刷写全程自己接管场，无需重复操作（重复关场还会跟后续开场抢时序）。
+    if (s_agc_mon_on) {
+        s_agc_mon_on = false;
+        printf("[AGC MON] 刷写开始，已自动关闭 AGC 实时检测（场交由刷写流程接管）\n");
+    }
+
     if (!pn5180_hal_is_ready()) {
         snprintf(s_status_msg, sizeof(s_status_msg), "NFC 射频前端未就绪（PN5180 初始化失败），无法刷屏！");
         s_refresh_error = true;
@@ -1514,6 +1567,97 @@ static esp_err_t index_get_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// GET /api/agc -> 读监测缓存。开启监测时完全不碰 SPI（HTTP 请求再多也不影响总线）；
+// 关闭监测且场开着时现场读一次，方便"只想看一眼"的场景。
+// age_ms = 距最近一次有效采样的毫秒数，-1 表示这一轮还没采到过有效值。
+static esp_err_t agc_get_handler(httpd_req_t *req)
+{
+    char json_buf[192];
+    bool rf_on = pn5180_is_rf_on();
+    unsigned val = 0;
+    long long age_ms = -1;
+
+    if (s_agc_mon_on) {
+        val = s_agc_mon_val;
+        if (s_agc_mon_ts > 0) {
+            age_ms = (esp_timer_get_time() - s_agc_mon_ts) / 1000;
+        }
+    } else if (rf_on) {
+        val = pn5180_get_agc();
+        age_ms = 0;
+    }
+
+    snprintf(json_buf, sizeof(json_buf),
+             "{\"on\":%s,\"agc\":%u,\"min\":%u,\"max\":%u,\"age_ms\":%lld,\"rf\":%d}",
+             s_agc_mon_on ? "true" : "false",
+             val,
+             (unsigned)(s_agc_mon_min == 0xFFFF ? 0 : s_agc_mon_min),
+             (unsigned)s_agc_mon_max,
+             age_ms,
+             rf_on ? 1 : 0);
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_sendstr(req, json_buf);
+    return ESP_OK;
+}
+
+// POST /api/agc/monitor?on=1|0 -> 开 / 关持续采样（设置页那个开关）。
+// 开关直接联动射频场：开 = 起场 + 开始采样，关 = 停采样 + 关场。
+// 否则会出现"开关开了但场是关的"——采样任务被 is_rf_on() 挡住，前端永远显示 "--"。
+// 刷写中拒绝开启：D3 的每块收发对总线时序敏感，多一路 10Hz 寄存器读会插进间隙里。
+static esp_err_t agc_monitor_post_handler(httpd_req_t *req)
+{
+    char qbuf[32] = {0};
+    char vbuf[8]  = {0};
+    bool want = true;                       // 没带参数时按"开启"处理
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK &&
+        httpd_query_key_value(qbuf, "on", vbuf, sizeof(vbuf)) == ESP_OK) {
+        want = (vbuf[0] != '0');
+    }
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    if (want && s_refresh_busy) {
+        httpd_resp_sendstr(req,
+            "{\"ok\":false,\"msg\":\"刷写进行中，AGC 检测已被自动关闭，请等本轮结束\"}");
+        return ESP_OK;
+    }
+
+    if (want) {
+        // 先起场再置采样开关：采样任务以 is_rf_on() 为门槛，场没起来时置 on 也没用。
+        // rf_field_on 内部会等 TX_RFON（失败还会硬复位重试），返回 true 只代表命令已下发，
+        // 必须再查 is_rf_on() 才是真实场状态。
+        printf("[AGC MON] 开启检测，发起 RF_ON...\n");
+        pn5180_rf_field_on();
+        if (!pn5180_is_rf_on()) {
+            printf("[AGC MON] 起场失败，检测未开启\n");
+            httpd_resp_sendstr(req,
+                "{\"ok\":false,\"msg\":\"射频场开启失败，请检查天线/供电后重试\"}");
+            return ESP_OK;
+        }
+        // 每次开启都从空白统计开始，否则 min/max 会带着上一轮的历史值。
+        s_agc_mon_val = 0;
+        s_agc_mon_ts  = 0;
+        s_agc_mon_min = 0xFFFF;
+        s_agc_mon_max = 0;
+    } else {
+        // 关场前确认不在刷写：刷写流程自己管场，别把它的场误关了。
+        // 正常路径下前端此时已因 on=false 停表，这里是防御性判断。
+        if (!s_refresh_busy) {
+            pn5180_rf_field_off();
+            printf("[AGC MON] 关闭检测，射频场已关闭\n");
+        }
+    }
+    s_agc_mon_on = want;
+
+    char json_buf[64];
+    snprintf(json_buf, sizeof(json_buf), "{\"ok\":true,\"on\":%s}", want ? "true" : "false");
+    httpd_resp_sendstr(req, json_buf);
+    return ESP_OK;
+}
+
 // GET /api/status -> 轮询当前墨水屏刷新进度与状态
 static esp_err_t status_get_handler(httpd_req_t *req)
 {
@@ -1522,8 +1666,15 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     char json_buf[384];
     // AGC 只在射场开着时才有意义：场关闭时寄存器里是上一轮的残留值，
     // 直接给前端看会让人以为"场还在"，所以这里明确区分 rf=0。
+    // 监测任务开着时直接用它的缓存 —— 它 10Hz 采样，比这里现场读一次更准，
+    // 也避免 /api/status 每 2.5s 额外插一次 SPI 事务。
     bool rf_on = pn5180_is_rf_on();
-    unsigned agc = rf_on ? pn5180_get_agc() : 0;
+    unsigned agc;
+    if (s_agc_mon_on && s_agc_mon_ts > 0) {
+        agc = s_agc_mon_val;
+    } else {
+        agc = rf_on ? pn5180_get_agc() : 0;
+    }
     snprintf(json_buf, sizeof(json_buf),
              "{\"busy\":%s,\"percent\":%d,\"status\":\"%s\",\"done\":%s,\"error\":%s,"
              "\"aborted\":%s,\"agc\":%u,\"rf\":%d}",
@@ -1810,9 +1961,14 @@ esp_err_t wifi_portal_start(void)
     // 3. 启动 DNS 劫持后台服务
     xTaskCreate(dns_server_task, "dns_server", 2560, NULL, 5, &s_dns_task_handle);
 
+    // 3.5 AGC 实时监测任务（常驻，采样开关由设置页控制）。
+    // 优先级 4 低于 HTTP(5)：它只是周期性读一个寄存器，不该跟 HTTP 抢 CPU；
+    // 关闭状态下每 200ms 只醒一次看一眼标志就继续睡，几乎不吃调度。
+    xTaskCreate(agc_monitor_task, "agc_mon", 2560, NULL, 4, NULL);
+
     // 4. 启动 HTTP 嵌入式 Web 工作台服务
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
-    http_cfg.max_uri_handlers = 16;      // 现有 6 个（含 /api/reboot）+ Wi-Fi 配网 4 个，留余量
+    http_cfg.max_uri_handlers = 16;      // 现有 12 个（页面/状态/上传/停止/重启/AGC×2 + Wi-Fi 4 个），留余量
     http_cfg.stack_size = 8192;
     http_cfg.lru_purge_enable = true;
 
@@ -1899,6 +2055,23 @@ esp_err_t wifi_portal_start(void)
             .user_ctx = NULL
         };
         httpd_register_uri_handler(s_http_server, &wifi_forget_uri);
+
+        // 设置页：AGC 实时检测开关（GET 取缓存值 / POST 开关采样）
+        httpd_uri_t agc_get_uri = {
+            .uri = "/api/agc",
+            .method = HTTP_GET,
+            .handler = agc_get_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_http_server, &agc_get_uri);
+
+        httpd_uri_t agc_mon_uri = {
+            .uri = "/api/agc/monitor",
+            .method = HTTP_POST,
+            .handler = agc_monitor_post_handler,
+            .user_ctx = NULL
+        };
+        httpd_register_uri_handler(s_http_server, &agc_mon_uri);
 
         ESP_LOGI(TAG, "HTTP Server started on http://%s/", WIFI_PORTAL_IP);
         return ESP_OK;
