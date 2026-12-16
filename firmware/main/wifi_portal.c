@@ -474,10 +474,10 @@ static void nfc_refresh_worker_task(void *pvParameters)
            uid[0], uid[1], uid[2], uid[3], sak, pn5180_get_agc());
 
     // Stage 2: Precharge Rail (2000ms)
-    printf("\n[Stage 2/6] 纯载波预充电 3.3V 储能电容母线 (2000ms)...\n");
-    snprintf(s_status_msg, sizeof(s_status_msg), "已识别标签，正在对 3.3V 储能电容预充电 (2秒)...");
+    printf("\n[Stage 2/6] 纯载波预充电 3.3V 储能电容母线 (3000ms)...\n");
+    snprintf(s_status_msg, sizeof(s_status_msg), "已识别标签，正在对 3.3V 储能电容预充电 (3秒)...");
     s_progress_percent = 35;
-    if (!refresh_wait_ms(2000)) {
+    if (!refresh_wait_ms(3000)) {
         refresh_abort_exit("预充电");
     }
 
