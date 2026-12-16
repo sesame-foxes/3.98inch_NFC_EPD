@@ -34,8 +34,9 @@ extern "C" {
  * 同理也不得插入 500ms 级别的长回血：无调制时间超过屏幕 FWT 会丢掉
  * ISO-DEP 接收状态，块号随即错位。
  */
-#define EPD_D3_SUBPACKET_GAP_MS 12
-#define EPD_D3_BLOCK_GAP_MS     100
+// 【test 分支对照实验】对齐初始版 afdd066 的间隔：子包 8ms / 块间隙 20ms。
+#define EPD_D3_SUBPACKET_GAP_MS 8
+#define EPD_D3_BLOCK_GAP_MS     20
 
 // D4 报文里的高压泵预充脉宽（单位 100ms，合法范围 100~12700）。
 //
@@ -72,7 +73,8 @@ extern "C" {
 
 // 旧的"持续 DE 轮询护航"参数（epd_hold_and_keepalive 用，当前主流程不调用）。
 // 保留定义是为了需要时能手动跑一遍原始护航逻辑做对照。
-#define EPD_ESCORT_HOLD_SECONDS          300
+// 【test 分支对照实验】对齐初始版 22s（当前主流程不读此值，仅 on_escort_progress 分母用）。
+#define EPD_ESCORT_HOLD_SECONDS          22
 #define EPD_ESCORT_POLL_MS               2000
 #define EPD_ESCORT_IDLE_CONFIRM          3    // 连续 N 次 IDLE 才认定完成
 
@@ -117,8 +119,10 @@ extern "C" {
 // 实测 61 次查询全部零应答 —— 这块屏进入电泳后整段不应答，密集轮询拿不到任何信息，
 // 反而把唯一的发射动作压在刷新窗口里。已回退到稀疏探活（30s 一次）。
 // 若出现"缺一块 / 半幅"，第一个加回去的是这里的保场时长（34 -> 42），不要动块间隙。
+// 【test 分支对照实验】对齐初始版 afdd066 的护航 22s：路径一保场总时长 34 -> 22。
+// 探活间隔保持 30s 不变（22s 内只会探 0~1 次，接近初始版全程纯载波不打扰）。
 #define EPD_D4_OK_POLL_MS                30000  // 探活间隔：纯保场为主，30s 才打扰一次
-#define EPD_D4_OK_POLL_SECONDS           34     // 同会话探活总预算（不打断会话）
+#define EPD_D4_OK_POLL_SECONDS           22     // 同会话探活总预算（不打断会话）
 
 typedef struct {
     uint8_t block;
