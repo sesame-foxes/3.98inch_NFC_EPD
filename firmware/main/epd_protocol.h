@@ -35,7 +35,7 @@ extern "C" {
  * ISO-DEP 接收状态，块号随即错位。
  */
 #define EPD_D3_SUBPACKET_GAP_MS 10
-#define EPD_D3_BLOCK_GAP_MS     120
+#define EPD_D3_BLOCK_GAP_MS     300
 
 // D4 报文里的高压泵预充脉宽（单位 100ms，合法范围 100~12700）。
 //
@@ -64,7 +64,7 @@ extern "C" {
 //   3500ms -> 当前值，在 2500 的临界点上留 1s 余量，避免"图稍复杂/屏稍偏"就掉回去
 // 判据只能用"目标图能不能刷完"。曾用 AGC 曲线判定本参数无效（D4 后 200ms 冲 187、
 // 1s 跌回 146），那条依据是错的：AGC 是接收链增益，不反映供电余量。
-#define EPD_PRE_D4_CARRIER_MS 4000
+#define EPD_PRE_D4_CARRIER_MS 3500
 
 // D4 等最终应答的兜底预算（屏幕一帧都不回时用）。
 // S(WTX) 之后的等待由传输层按 WTXM 窗口控制，这里只兜底 power + 8s ≈ 10s。
