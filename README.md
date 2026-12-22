@@ -9,6 +9,9 @@
 </p>
 
 ---
+
+## 兄弟萌，我放弃了，刷写太玄学了。有时候百分百能刷，有时候又一直刷不出来。我试了各种方法，和ai搞了好久都没有一个好的办法。本来以为AGC能参考，结果发现有时候200多刷不了，有时候130也成功了，我没招了。。
+
 下载地址 https://github.com/sesame-foxes/3.98inch_NFC_EPD/releases/download/latest/epd-nfc-firmware.zip
 ## 项目亮点
 
